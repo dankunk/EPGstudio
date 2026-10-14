@@ -1,0 +1,30 @@
+[project]
+name = "epg-studio"
+version = "0.1.0"
+description = "High-performance EPG annotation suite and AI segmentation pipeline"
+readme = "README.md"
+authors = [
+    { name = "Daniel Kunk", email = "daniel.kunk@colostate.edu" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "numpy>=1.24.0",
+    "pandas>=2.0.0",
+    "pyopengl>=3.1.7",
+    "pyqt6>=6.6.0",
+    "pyqtgraph>=0.13.3",
+    "scipy>=1.11.0",
+    "torch>=2.6.0",
+    "torchaudio>=2.6.0",
+    "torchvision>=0.21.0",
+]
+
+[project.scripts]
+epg-studio = "epg_studio.app:main"
+
+[[tool.uv.index]]
+url = "https://download.pytorch.org/whl/cu124"
+
+[build-system]
+requires = ["uv_build>=0.12.0,<0.13.0"]
+build-backend = "uv_build"
