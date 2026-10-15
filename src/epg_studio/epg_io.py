@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import List, Dict, Tuple
 
 # Standard Stylet+ Waveform Codes & Color Palette
-# Supports Code 8 (and alias 3) for 'pd', and Code 12 (and alias 99) for 'End'
 WAVEFORM_SPECS: Dict[int, Dict[str, str]] = {
     1:  {"name": "NP",  "desc": "Non-probing", "color": "#9E9E9E", "key": "1"},
     2:  {"name": "C",   "desc": "Pathway phase", "color": "#42A5F5", "key": "2"},
@@ -22,6 +21,18 @@ END_CODES = {12, 99}
 NAME_TO_CODE = {v["name"].lower(): k for k, v in WAVEFORM_SPECS.items()}
 CODE_TO_IDX = {1: 0, 2: 1, 8: 2, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}
 IDX_TO_CODE = {0: 1, 1: 2, 2: 8, 3: 4, 4: 5, 5: 6, 6: 7}
+
+# Canonical allowed transitions (from_cls -> to_cls) so short-bout filtering never deletes a required bridge
+_ALLOWED_TRANS = np.array([
+    # To: NP, C, pd, E1, E2, F, G
+    [1,  1,  0,  0,  0,  0,  0],  # 0: NP
+    [1,  1,  1,  1,  0,  1,  1],  # 1: C
+    [0,  1,  1,  0,  0,  0,  0],  # 2: pd
+    [1,  1,  0,  1,  1,  1,  0],  # 3: E1
+    [1,  1,  0,  1,  1,  0,  0],  # 4: E2
+    [1,  1,  0,  0,  0,  1,  0],  # 5: F
+    [1,  1,  0,  0,  0,  0,  1],  # 6: G
+], dtype=bool)
 
 
 @dataclass
@@ -45,10 +56,6 @@ class EPGFileHandler:
 
     @staticmethod
     def get_hourly_sequence(filepath: str) -> Tuple[List[str], int, int]:
-        """
-        Given a file like '8h_16zt_2023_2_10-ch1.D01', discovers all sibling hourly files
-        ('.D01' through '.D08', etc.) in the same folder sorted by hour number.
-        """
         dir_name = os.path.dirname(filepath) or "."
         base_name, ext = os.path.splitext(os.path.basename(filepath))
         m = re.match(r"^\.[dD](\d+)$", ext)
@@ -83,10 +90,6 @@ class EPGFileHandler:
 
     @staticmethod
     def _sanitize_voltage_array(v: np.ndarray, fs: int = 100) -> np.ndarray:
-        """
-        Trims binary Stylet+ file header bytes to exact 1-hour sample count (360,000 at 100 Hz)
-        and removes non-finite float artifacts.
-        """
         v = np.asarray(v, dtype=np.float32)
         expected_hour_samples = 3600 * fs
         if len(v) > expected_hour_samples and (len(v) - expected_hour_samples) < 4096:
@@ -104,7 +107,6 @@ class EPGFileHandler:
         fs: int = 100,
         time_offset_sec: float = 0.0
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Loads a single EPG signal file (.D01, .D02, ..., .csv, .txt, .dat)."""
         ext = os.path.splitext(filepath)[1].lower()
 
         if ext in [".csv", ".txt", ".asc", ".dat"]:
@@ -132,7 +134,6 @@ class EPGFileHandler:
 
     @staticmethod
     def load_stitched_sequence(filepaths: List[str], fs: int = 100) -> Tuple[np.ndarray, np.ndarray]:
-        """Stitches sequential hourly files (.D01 through .D08) into one continuous multi-hour trace."""
         v_chunks = []
         for fpath in filepaths:
             _, v_part = EPGFileHandler.load_signal(fpath, fs=fs, time_offset_sec=0.0)
@@ -144,11 +145,27 @@ class EPGFileHandler:
         return t_full, v_full
 
     @staticmethod
+    def deduplicate_consecutive_points(points: List[AnnotationPoint]) -> List[AnnotationPoint]:
+        """
+        Ensures annotation points are sorted by time and that the same waveform code
+        NEVER appears back-to-back or consecutively.
+        """
+        if not points:
+            return []
+        sorted_pts = sorted(points, key=lambda p: p.time_sec)
+        cleaned: List[AnnotationPoint] = []
+        for pt in sorted_pts:
+            if pt.code in END_CODES:
+                cleaned.append(pt)
+                break
+            # Collapse back-to-back identical waveform codes (keep the initial onset)
+            if cleaned and cleaned[-1].code == pt.code:
+                continue
+            cleaned.append(pt)
+        return cleaned
+
+    @staticmethod
     def load_ana(filepath: str) -> List[AnnotationPoint]:
-        """
-        Reads a Stylet+ .ANA file. Automatically handles UTF-16 LE (with or without BOM),
-        UTF-8-SIG, and ASCII/CP1252 encodings, plus Stylet+ codes 8 (pd) and 12 (End).
-        """
         with open(filepath, "rb") as f:
             raw_bytes = f.read()
 
@@ -161,7 +178,6 @@ class EPGFileHandler:
         else:
             text = raw_bytes.decode("utf-8", errors="ignore")
 
-        # Strip any residual null characters or BOM markers
         text = text.replace("\x00", "").replace("\ufeff", "")
 
         points: List[AnnotationPoint] = []
@@ -181,7 +197,6 @@ class EPGFileHandler:
                 if code == -1:
                     continue
 
-            # Unify legacy code 3 -> 8 (pd) and 99 -> 12 (End)
             if code == 3:
                 code = 8
             elif code == 99:
@@ -194,20 +209,20 @@ class EPGFileHandler:
             except ValueError:
                 continue
 
-        return sorted(points, key=lambda p: p.time_sec)
+        return EPGFileHandler.deduplicate_consecutive_points(points)
 
     @staticmethod
     def save_ana(filepath: str, points: List[AnnotationPoint], end_time_sec: float) -> None:
-        """Writes annotations in standard Stylet+ tab-delimited .ANA format (using code 12 for End)."""
-        sorted_pts = sorted([p for p in points if p.code not in END_CODES], key=lambda x: x.time_sec)
+        """Writes annotations in standard Stylet+ tab-delimited .ANA format with zero consecutive duplicates."""
+        deduped = EPGFileHandler.deduplicate_consecutive_points(points)
+        valid_pts = [p for p in deduped if p.code not in END_CODES]
         with open(filepath, "w", encoding="utf-8") as f:
-            for pt in sorted_pts:
+            for pt in valid_pts:
                 f.write(f"{pt.code}\t{pt.time_sec:.2f}\t{pt.voltage:.0f}\n")
             f.write(f"12\t{end_time_sec:.1f}\t0\n")
 
     @staticmethod
     def points_to_dense_labels(points: List[AnnotationPoint], n_samples: int, fs: int = 100) -> np.ndarray:
-        """Converts point-onset .ANA markers into a sample-by-sample dense class index array (0..6)."""
         dense = np.zeros(n_samples, dtype=np.int64)
         sorted_pts = sorted(points, key=lambda x: x.time_sec)
         for i, pt in enumerate(sorted_pts):
@@ -222,6 +237,19 @@ class EPGFileHandler:
         return dense
 
     @staticmethod
+    def _merge_adjacent_identical_runs(runs: List[List[int]]) -> List[List[int]]:
+        """Merges any adjacent runs `[cls_idx, start_idx, end_idx]` that have the same `cls_idx`."""
+        if not runs:
+            return []
+        merged: List[List[int]] = [runs[0][:]]
+        for r in runs[1:]:
+            if r[0] == merged[-1][0]:
+                merged[-1][2] = r[2]
+            else:
+                merged.append(r[:])
+        return merged
+
+    @staticmethod
     def dense_labels_to_points(
         dense: np.ndarray,
         voltage: np.ndarray,
@@ -229,19 +257,73 @@ class EPGFileHandler:
         min_duration_sec: float = 0.5,
         time_offset_sec: float = 0.0
     ) -> List[AnnotationPoint]:
-        """Converts dense sample predictions back into clean Stylet+ .ANA transition points."""
-        if len(dense) == 0:
+        """
+        Converts dense sample predictions into clean Stylet+ .ANA transition points.
+        Uses Run-Length Encoding (RLE) + grammar-safe short-bout absorption + adjacent
+        run merging so the same annotation NEVER appears consecutively.
+        """
+        n_samples = len(dense)
+        if n_samples == 0:
             return []
-        points: List[AnnotationPoint] = []
+
+        min_samples = max(1, int(round(min_duration_sec * fs)))
+
+        # Step 1: Build initial Run-Length Encoded segments: [cls_idx, start_idx, end_idx]
         change_indices = np.where(np.diff(dense, prepend=dense[0] - 1) != 0)[0]
+        runs: List[List[int]] = []
+        for i, start_idx in enumerate(change_indices):
+            end_idx = int(change_indices[i + 1]) if (i + 1) < len(change_indices) else n_samples
+            cls_idx = int(dense[start_idx])
+            runs.append([cls_idx, int(start_idx), end_idx])
 
-        for idx in change_indices:
-            t_sec = (idx / float(fs)) + float(time_offset_sec)
-            code = IDX_TO_CODE.get(int(dense[idx]), 1)
-            if points and (t_sec - points[-1].time_sec) < min_duration_sec:
+        runs = EPGFileHandler._merge_adjacent_identical_runs(runs)
+
+        # Step 2: Iteratively absorb segments shorter than `min_samples` into neighbors,
+        # while preserving required biological bridges (e.g., E1 between C and E2)
+        changed = True
+        while changed and len(runs) > 1:
+            changed = False
+            for i in range(len(runs)):
+                cls_i, s_i, e_i = runs[i]
+                dur_samples = e_i - s_i
+                if dur_samples >= min_samples:
+                    continue
+
+                if i == 0:
+                    # Absorb leading micro-segment into the second segment
+                    runs[1][1] = s_i
+                    runs.pop(0)
+                    runs = EPGFileHandler._merge_adjacent_identical_runs(runs)
+                    changed = True
+                    break
+                elif i == len(runs) - 1:
+                    # Absorb trailing micro-segment into the preceding segment
+                    runs[-2][2] = e_i
+                    runs.pop(-1)
+                    runs = EPGFileHandler._merge_adjacent_identical_runs(runs)
+                    changed = True
+                    break
+                else:
+                    prev_cls = runs[i - 1][0]
+                    next_cls = runs[i + 1][0]
+                    # Only absorb if prev_cls -> next_cls is a valid transition (or identical class)
+                    if prev_cls == next_cls or _ALLOWED_TRANS[prev_cls, next_cls]:
+                        runs[i - 1][2] = e_i
+                        runs.pop(i)
+                        runs = EPGFileHandler._merge_adjacent_identical_runs(runs)
+                        changed = True
+                        break
+
+        # Step 3: Emit strictly non-consecutive AnnotationPoints
+        points: List[AnnotationPoint] = []
+        for cls_idx, start_idx, _ in runs:
+            code = IDX_TO_CODE.get(cls_idx, 1)
+            if points and points[-1].code == code:
                 continue
-            points.append(AnnotationPoint(code=code, time_sec=t_sec, voltage=float(voltage[idx])))
+            t_sec = round((start_idx / float(fs)) + float(time_offset_sec), 2)
+            volt = float(voltage[min(len(voltage) - 1, max(0, start_idx))])
+            points.append(AnnotationPoint(code=code, time_sec=t_sec, voltage=volt))
 
-        end_t = (len(dense) / float(fs)) + float(time_offset_sec)
+        end_t = round((n_samples / float(fs)) + float(time_offset_sec), 1)
         points.append(AnnotationPoint(code=12, time_sec=end_t, voltage=0.0))
         return points

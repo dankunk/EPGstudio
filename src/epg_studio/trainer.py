@@ -12,12 +12,11 @@ from torch.utils.data import Dataset, DataLoader
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from .epg_io import EPGFileHandler, WAVEFORM_SPECS, IDX_TO_CODE
-from .models import build_model
+from .models import build_model, compute_grammar_transition_loss
 
 
 @dataclass
 class PairedRecording:
-    """Represents a discovered raw EPG signal sequence paired with its ground-truth .ANA file."""
     base_name: str
     signal_paths: List[str]
     ana_path: str
@@ -26,10 +25,6 @@ class PairedRecording:
 
 
 def discover_paired_recordings(data_dir: str) -> List[PairedRecording]:
-    """
-    Scans `data_dir` for .ANA files and pairs them with matching raw EPG signal files
-    (.D01..D08, .csv, .txt, .dat). Requires at least 2 valid annotation rows.
-    """
     if not os.path.isdir(data_dir):
         return []
 
@@ -122,7 +117,6 @@ def _extract_windows_from_recordings(
         if len(pts) < 2:
             continue
 
-        # Stitch all hourly files (.D01-.D08) if .ANA spans > 1 hour
         if len(rec.signal_paths) > 1 and rec.max_time_sec > 3650.0:
             _, v = EPGFileHandler.load_stitched_sequence(rec.signal_paths, fs=fs)
         else:
@@ -159,7 +153,6 @@ def build_train_val_datasets(
 ) -> Tuple[EPGWindowDataset, EPGWindowDataset, np.ndarray, Dict[str, int]]:
     rng = np.random.default_rng(seed)
 
-    # Recording-level split when >= 5 recordings to prevent window overlap leakage
     if len(paired_list) >= 5:
         perm = rng.permutation(len(paired_list))
         n_val_recs = max(1, int(round(len(paired_list) * val_fraction)))
@@ -175,7 +168,6 @@ def build_train_val_datasets(
         X_train, Y_train = X_all[:n_train], Y_all[:n_train]
         X_val, Y_val = X_all[n_train:], Y_all[n_train:]
 
-    # Inverse-frequency class weights across the 7 biological waveform states
     class_counts = np.bincount(Y_train.ravel(), minlength=7).astype(np.float64)
     class_weights = np.zeros(7, dtype=np.float32)
     present_mask = class_counts > 0
@@ -220,12 +212,12 @@ def compute_macro_f1_and_cm(preds: np.ndarray, targets: np.ndarray, num_classes:
 
 
 class TrainingWorkerThread(QThread):
-    progress_updated = pyqtSignal(int, int, str)               # (step, total, msg)
-    live_batch_loss = pyqtSignal(float, float)                 # (fractional_epoch, smoothed_batch_loss)
-    epoch_completed = pyqtSignal(int, float, float, float)     # (epoch, train_loss, val_loss, val_f1)
-    dataset_loaded_info = pyqtSignal(str)                      # (summary_log_text)
-    training_finished = pyqtSignal(str, float)                 # (run_dir, best_val_loss)
-    training_failed = pyqtSignal(str)                          # (error_message)
+    progress_updated = pyqtSignal(int, int, str)                       # (step, total, msg)
+    live_batch_loss = pyqtSignal(float, float)                         # (fractional_epoch, ema_loss)
+    epoch_completed = pyqtSignal(int, float, float, float, int, float) # (epoch, tr_loss, val_loss, val_f1, best_ep, best_val_loss)
+    dataset_loaded_info = pyqtSignal(str)                              # (summary_log_text)
+    training_finished = pyqtSignal(str, float, int, bool)              # (run_dir, best_val_loss, best_epoch, stopped_early)
+    training_failed = pyqtSignal(str)                                  # (error_message)
 
     def __init__(
         self,
@@ -237,8 +229,10 @@ class TrainingWorkerThread(QThread):
         window_samples: int = 4096,
         val_split: float = 0.20,
         epochs: int = 25,
-        batch_size: int = 8,
-        lr: float = 1e-3
+        batch_size: int = 16,
+        lr: float = 1e-3,
+        patience: int = 6,
+        use_grammar_loss: bool = True
     ):
         super().__init__()
         self.data_dir = data_dir
@@ -251,6 +245,8 @@ class TrainingWorkerThread(QThread):
         self.epochs = epochs
         self.batch_size = batch_size
         self.lr = lr
+        self.patience = patience
+        self.use_grammar_loss = use_grammar_loss
         self._stop_requested = False
 
     def request_stop(self):
@@ -266,7 +262,6 @@ class TrainingWorkerThread(QThread):
                 )
                 return
 
-            # Use non-overlapping windows on large multi-hour corpora for fast epochs
             stride = self.window_samples if len(paired) >= 8 else max(512, self.window_samples // 2)
 
             train_ds, val_ds, class_weights, class_summary = build_train_val_datasets(
@@ -301,6 +296,8 @@ class TrainingWorkerThread(QThread):
                 "stride_samples": stride,
                 "val_split": self.val_split,
                 "epochs": self.epochs,
+                "early_stop_patience": self.patience,
+                "use_grammar_loss": self.use_grammar_loss,
                 "batch_size": self.batch_size,
                 "learning_rate": self.lr,
                 "device": device,
@@ -311,7 +308,8 @@ class TrainingWorkerThread(QThread):
                 "paired_recordings": [p.base_name for p in paired],
                 "waveform_classes": {str(k): v["name"] for k, v in WAVEFORM_SPECS.items() if k != 12}
             }
-            with open(os.path.join(run_dir, "training_config.json"), "w", encoding="utf-8") as f:
+            cfg_path = os.path.join(run_dir, "training_config.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
                 json.dump(config, f, indent=2)
 
             train_loader = DataLoader(train_ds, batch_size=self.batch_size, shuffle=True, drop_last=False)
@@ -324,9 +322,13 @@ class TrainingWorkerThread(QThread):
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, self.epochs))
 
             best_val_loss = float("inf")
+            best_epoch = 1
+            epochs_without_improvement = 0
+            stopped_early_on_plateau = False
+
             log_csv_path = os.path.join(run_dir, "training_log.csv")
             with open(log_csv_path, "w", encoding="utf-8") as log_f:
-                log_f.write("epoch,train_loss,val_loss,val_acc,val_macro_f1\n")
+                log_f.write("epoch,train_loss,val_loss,val_acc,val_macro_f1,is_best\n")
 
             ema_loss: Optional[float] = None
 
@@ -349,10 +351,9 @@ class TrainingWorkerThread(QThread):
                     logits = model(bx)
                     ce_loss = criterion(logits, by)
 
-                    if self.arch != "disco_cnn" and logits.ndim == 3:
-                        probs = F.softmax(logits, dim=1)
-                        temporal_diff = torch.mean(torch.abs(probs[:, :, 1:] - probs[:, :, :-1]))
-                        loss = ce_loss + 0.05 * temporal_diff
+                    if self.arch != "disco_cnn" and logits.ndim == 3 and self.use_grammar_loss:
+                        grammar_loss = compute_grammar_transition_loss(logits)
+                        loss = ce_loss + grammar_loss
                     else:
                         loss = ce_loss
 
@@ -371,7 +372,7 @@ class TrainingWorkerThread(QThread):
                             b_idx,
                             total_batches,
                             f"Epoch {epoch}/{self.epochs} [Batch {b_idx}/{total_batches}] "
-                            f"Live Loss: {ema_loss:.4f} ({device.upper()})"
+                            f"Live Loss: {ema_loss:.4f} | Best Val: {best_val_loss:.4f} (Ep {best_epoch})"
                         )
 
                 scheduler.step()
@@ -400,11 +401,23 @@ class TrainingWorkerThread(QThread):
                 val_acc = float(np.mean(preds_cat == targets_cat))
                 val_f1, f1_per_cls, cm = compute_macro_f1_and_cm(preds_cat, targets_cat, num_classes=7)
 
+                # Check if validation loss improved before plateau
+                is_best = val_loss < (best_val_loss - 1e-4)
+                if is_best:
+                    best_val_loss = val_loss
+                    best_epoch = epoch
+                    epochs_without_improvement = 0
+                else:
+                    epochs_without_improvement += 1
+
                 with open(log_csv_path, "a", encoding="utf-8") as log_f:
-                    log_f.write(f"{epoch},{train_loss:.5f},{val_loss:.5f},{val_acc:.4f},{val_f1:.4f}\n")
+                    log_f.write(
+                        f"{epoch},{train_loss:.5f},{val_loss:.5f},{val_acc:.4f},{val_f1:.4f},{int(is_best)}\n"
+                    )
 
                 ckpt_payload = {
                     "epoch": epoch,
+                    "best_epoch": best_epoch,
                     "arch": self.arch,
                     "model_state_dict": model.state_dict(),
                     "config": config,
@@ -413,8 +426,13 @@ class TrainingWorkerThread(QThread):
                 }
                 torch.save(ckpt_payload, os.path.join(run_dir, "last_model.pt"))
 
-                if val_loss <= best_val_loss:
-                    best_val_loss = val_loss
+                if is_best:
+                    config["best_epoch"] = best_epoch
+                    config["best_val_loss"] = round(best_val_loss, 5)
+                    config["best_val_macro_f1"] = round(val_f1, 4)
+                    with open(cfg_path, "w", encoding="utf-8") as f:
+                        json.dump(config, f, indent=2)
+
                     torch.save(ckpt_payload, os.path.join(run_dir, "best_model.pt"))
                     np.savez(
                         os.path.join(run_dir, "metrics.val.npz"),
@@ -425,9 +443,18 @@ class TrainingWorkerThread(QThread):
                         epoch=epoch
                     )
 
-                self.epoch_completed.emit(epoch, train_loss, val_loss, val_f1)
+                self.epoch_completed.emit(epoch, train_loss, val_loss, val_f1, best_epoch, best_val_loss)
 
-            self.training_finished.emit(run_dir, best_val_loss)
+                # Trigger Early Stopping if plateau exceeds patience
+                if self.patience > 0 and epochs_without_improvement >= self.patience:
+                    stopped_early_on_plateau = True
+                    self.dataset_loaded_info.emit(
+                        f"[Early Stopping Triggered] Validation loss plateaued for {self.patience} epochs. "
+                        f"Restored best_model.pt from Epoch {best_epoch} (Val Loss: {best_val_loss:.4f})."
+                    )
+                    break
+
+            self.training_finished.emit(run_dir, best_val_loss, best_epoch, stopped_early_on_plateau)
 
         except Exception as exc:
             self.training_failed.emit(str(exc))

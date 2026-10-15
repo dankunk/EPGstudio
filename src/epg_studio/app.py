@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QFileDialog, QTableWidget, QTableWidgetItem, QDockWidget,
     QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout,
     QMessageBox, QHeaderView, QTabWidget, QTextEdit, QSplitter, QInputDialog,
-    QLineEdit, QProgressBar
+    QLineEdit, QProgressBar, QCheckBox
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF
 from PyQt6.QtGui import (
@@ -144,7 +144,8 @@ class InferenceWorkerThread(QThread):
         time_offset_sec: float = 0.0,
         ckpt_path: Optional[str] = None,
         fallback_arch: str = "context_unet",
-        min_duration_sec: float = 1.0
+        min_duration_sec: float = 1.0,
+        use_viterbi_grammar: bool = True
     ):
         super().__init__()
         self.voltage = voltage
@@ -153,6 +154,7 @@ class InferenceWorkerThread(QThread):
         self.ckpt_path = ckpt_path
         self.fallback_arch = fallback_arch
         self.min_duration_sec = min_duration_sec
+        self.use_viterbi_grammar = use_viterbi_grammar
 
     def run(self):
         try:
@@ -161,7 +163,13 @@ class InferenceWorkerThread(QThread):
                 cfg = payload.get("config", {})
                 arch = payload.get("arch", cfg.get("architecture", self.fallback_arch))
                 win_samples = int(cfg.get("window_samples", 4096))
-                model_label = f"{os.path.basename(os.path.dirname(self.ckpt_path))} ({arch})"
+                best_ep = payload.get("best_epoch", payload.get("epoch", "?"))
+                v_loss = payload.get("val_loss", 0.0)
+                grammar_tag = "+ViterbiGrammar" if self.use_viterbi_grammar else "+RawArgmax"
+                model_label = (
+                    f"{os.path.basename(os.path.dirname(self.ckpt_path))} "
+                    f"[best_model.pt @ Ep {best_ep}, ValLoss={v_loss:.3f} {grammar_tag}]"
+                )
             else:
                 arch = self.fallback_arch
                 model = build_model(arch, num_classes=7)
@@ -169,7 +177,12 @@ class InferenceWorkerThread(QThread):
                 model_label = f"Untrained {arch}"
 
             dense_preds = run_sliding_inference(
-                model, self.voltage, arch=arch, fs=self.fs, window_samples=win_samples
+                model,
+                self.voltage,
+                arch=arch,
+                fs=self.fs,
+                window_samples=win_samples,
+                use_viterbi_grammar=self.use_viterbi_grammar
             )
             points = EPGFileHandler.dense_labels_to_points(
                 dense_preds,
@@ -392,7 +405,7 @@ class EPGAnnotationSuite(QMainWindow):
 
         # 4. Right Dock: SLEAP-Style 3-Pillar Workflow
         dock = QDockWidget("SLEAP-Style EPG Workflow: Annotate • Train • Inference", self)
-        dock.setMinimumWidth(460)
+        dock.setMinimumWidth(470)
         dock.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea | Qt.DockWidgetArea.LeftDockWidgetArea)
         self.dock_tabs = QTabWidget()
         dock.setWidget(self.dock_tabs)
@@ -476,7 +489,7 @@ class EPGAnnotationSuite(QMainWindow):
 
         layout.addWidget(dir_group)
 
-        hp_group = QGroupBox("2. Architecture & Training Hyperparameters")
+        hp_group = QGroupBox("2. Architecture, Early Stopping & Biological Grammar")
         hp_form = QFormLayout(hp_group)
 
         self.train_arch_combo = QComboBox()
@@ -485,38 +498,59 @@ class EPGAnnotationSuite(QMainWindow):
         self.train_arch_combo.addItem("DiscoCNN1D (DiscoEPG 1024-sample Window Classifier)", "disco_cnn")
         hp_form.addRow("Model Type:", self.train_arch_combo)
 
+        split_win_row = QHBoxLayout()
         self.val_split_spin = QDoubleSpinBox()
         self.val_split_spin.setRange(0.05, 0.50)
         self.val_split_spin.setSingleStep(0.05)
         self.val_split_spin.setDecimals(2)
         self.val_split_spin.setValue(0.20)
-        hp_form.addRow("Validation Split:", self.val_split_spin)
-
         self.win_spin = QSpinBox()
         self.win_spin.setRange(512, 60000)
         self.win_spin.setSingleStep(512)
         self.win_spin.setValue(4096)
-        hp_form.addRow("Window Samples:", self.win_spin)
+        split_win_row.addWidget(QLabel("Val Split:"))
+        split_win_row.addWidget(self.val_split_spin)
+        split_win_row.addWidget(QLabel("Window:"))
+        split_win_row.addWidget(self.win_spin)
+        hp_form.addRow("Partitions:", split_win_row)
 
         ep_batch_row = QHBoxLayout()
         self.epochs_spin = QSpinBox()
         self.epochs_spin.setRange(1, 500)
-        self.epochs_spin.setValue(25)
+        self.epochs_spin.setValue(30)
+        self.patience_spin = QSpinBox()
+        self.patience_spin.setRange(0, 100)
+        self.patience_spin.setValue(6)
+        self.patience_spin.setToolTip(
+            "Stop early if validation loss plateaus for X epochs and keep best_model.pt before plateau (0 = disable)"
+        )
+        ep_batch_row.addWidget(QLabel("Max Epochs:"))
+        ep_batch_row.addWidget(self.epochs_spin)
+        ep_batch_row.addWidget(QLabel("Plateau Patience:"))
+        ep_batch_row.addWidget(self.patience_spin)
+        hp_form.addRow("Early Stop:", ep_batch_row)
+
+        lr_batch_row = QHBoxLayout()
         self.batch_spin = QSpinBox()
         self.batch_spin.setRange(1, 128)
         self.batch_spin.setValue(16)
-        ep_batch_row.addWidget(QLabel("Epochs:"))
-        ep_batch_row.addWidget(self.epochs_spin)
-        ep_batch_row.addWidget(QLabel("Batch Size:"))
-        ep_batch_row.addWidget(self.batch_spin)
-        hp_form.addRow("Schedule:", ep_batch_row)
-
         self.lr_spin = QDoubleSpinBox()
         self.lr_spin.setDecimals(5)
         self.lr_spin.setRange(0.00001, 0.1)
         self.lr_spin.setSingleStep(0.0005)
         self.lr_spin.setValue(0.001)
-        hp_form.addRow("Learning Rate:", self.lr_spin)
+        lr_batch_row.addWidget(QLabel("Batch Size:"))
+        lr_batch_row.addWidget(self.batch_spin)
+        lr_batch_row.addWidget(QLabel("LR:"))
+        lr_batch_row.addWidget(self.lr_spin)
+        hp_form.addRow("Optimizer:", lr_batch_row)
+
+        self.grammar_loss_chk = QCheckBox("Enforce Canonical EPG Grammar Loss (C→pd→C, E1→E2)")
+        self.grammar_loss_chk.setChecked(True)
+        self.grammar_loss_chk.setToolTip(
+            "Penalizes biologically impossible state transitions during training backpropagation"
+        )
+        hp_form.addRow(self.grammar_loss_chk)
 
         layout.addWidget(hp_group)
 
@@ -544,9 +578,9 @@ class EPGAnnotationSuite(QMainWindow):
         self.train_status_lbl.setWordWrap(True)
         layout.addWidget(self.train_status_lbl)
 
-        # Live PyQtGraph Torch Loss Monitor
-        self.loss_plot = pg.PlotWidget(title="Live PyTorch Training Monitor (Batch Loss • Epoch Loss • Val F1)")
-        self.loss_plot.setMinimumHeight(210)
+        # Live PyQtGraph Torch Loss Monitor with Best Checkpoint Star Marker
+        self.loss_plot = pg.PlotWidget(title="Live PyTorch Training Monitor (★ Marks Best Checkpoint Before Plateau)")
+        self.loss_plot.setMinimumHeight(200)
         self.loss_plot.setLabel("bottom", "Epoch")
         self.loss_plot.setLabel("left", "Loss / F1 Score")
         self.loss_plot.showGrid(x=True, y=True, alpha=0.3)
@@ -565,6 +599,9 @@ class EPGAnnotationSuite(QMainWindow):
             pen=pg.mkPen("#66BB6A", width=2, style=Qt.PenStyle.DashLine),
             symbol="t", symbolSize=6, symbolBrush="#66BB6A", name="Val Macro F1"
         )
+        self.best_ckpt_marker = self.loss_plot.plot(
+            pen=None, symbol="star", symbolSize=14, symbolBrush="#FFEB3B", symbolPen="#000000", name="Best Checkpoint"
+        )
         layout.addWidget(self.loss_plot)
 
         self.dock_tabs.addTab(train_tab, "2. Train Model")
@@ -573,7 +610,7 @@ class EPGAnnotationSuite(QMainWindow):
         inf_tab = QWidget()
         layout = QVBoxLayout(inf_tab)
 
-        sel_group = QGroupBox("Select Trained Model Run (from models/)")
+        sel_group = QGroupBox("Select Trained Best Checkpoint (best_model.pt from models/)")
         sel_layout = QVBoxLayout(sel_group)
 
         combo_row = QHBoxLayout()
@@ -591,6 +628,13 @@ class EPGAnnotationSuite(QMainWindow):
         self.model_info_lbl.setStyleSheet("color: #81D4FA; font-size: 11px;")
         sel_layout.addWidget(self.model_info_lbl)
 
+        self.viterbi_grammar_chk = QCheckBox(
+            "Apply Canonical EPG Viterbi Grammar Decoder (Enforce NP→C, C→pd→C, E1→E2)"
+        )
+        self.viterbi_grammar_chk.setChecked(True)
+        self.viterbi_grammar_chk.setStyleSheet("font-weight: bold; color: #AED581;")
+        sel_layout.addWidget(self.viterbi_grammar_chk)
+
         min_dur_row = QHBoxLayout()
         min_dur_row.addWidget(QLabel("Min Bout Duration Filter (s):"))
         self.min_bout_spin = QDoubleSpinBox()
@@ -602,7 +646,7 @@ class EPGAnnotationSuite(QMainWindow):
 
         layout.addWidget(sel_group)
 
-        run_curr_btn = QPushButton("▶ Run Inference on Currently Loaded Signal")
+        run_curr_btn = QPushButton("▶ Run Best Checkpoint Inference on Current Signal")
         run_curr_btn.setStyleSheet(
             "background-color: #29B6F6; color: black; font-weight: bold; padding: 8px;"
         )
@@ -686,7 +730,6 @@ class EPGAnnotationSuite(QMainWindow):
             shortcut_act.triggered.connect(lambda checked, c=code: self.add_annotation_at_active_cursor(c))
             self.addAction(shortcut_act)
 
-        # Also bind key '3' as a convenient shortcut for 'pd' (Stylet+ code 8)
         pd_alias_act = QAction("Annotate pd (Key 3 alias)", self)
         pd_alias_act.setShortcut(QKeySequence("3"))
         pd_alias_act.triggered.connect(lambda: self.add_annotation_at_active_cursor(8))
@@ -755,6 +798,7 @@ class EPGAnnotationSuite(QMainWindow):
         self.train_loss_curve.setData([], [])
         self.val_loss_curve.setData([], [])
         self.val_f1_curve.setData([], [])
+        self.best_ckpt_marker.setData([], [])
 
         self.start_train_btn.setEnabled(False)
         self.stop_train_btn.setEnabled(True)
@@ -771,7 +815,9 @@ class EPGAnnotationSuite(QMainWindow):
             val_split=self.val_split_spin.value(),
             epochs=self.epochs_spin.value(),
             batch_size=self.batch_spin.value(),
-            lr=self.lr_spin.value()
+            lr=self.lr_spin.value(),
+            patience=self.patience_spin.value(),
+            use_grammar_loss=self.grammar_loss_chk.isChecked()
         )
         self.train_worker.dataset_loaded_info.connect(lambda msg: self.ai_log.append(msg))
         self.train_worker.progress_updated.connect(self._on_train_batch_progress)
@@ -796,7 +842,9 @@ class EPGAnnotationSuite(QMainWindow):
         self.batch_loss_y.append(ema_loss)
         self.batch_loss_curve.setData(self.batch_steps_x, self.batch_loss_y)
 
-    def _on_train_epoch_completed(self, epoch: int, tr_loss: float, val_loss: float, val_f1: float):
+    def _on_train_epoch_completed(
+        self, epoch: int, tr_loss: float, val_loss: float, val_f1: float, best_ep: int, best_val_loss: float
+    ):
         self.train_epochs_x.append(epoch)
         self.train_loss_y.append(tr_loss)
         self.val_loss_y.append(val_loss)
@@ -805,17 +853,24 @@ class EPGAnnotationSuite(QMainWindow):
         self.train_loss_curve.setData(self.train_epochs_x, self.train_loss_y)
         self.val_loss_curve.setData(self.train_epochs_x, self.val_loss_y)
         self.val_f1_curve.setData(self.train_epochs_x, self.val_f1_y)
+        self.best_ckpt_marker.setData([best_ep], [best_val_loss])
 
         self.train_status_lbl.setText(
-            f"Epoch {epoch}: Train Loss={tr_loss:.4f} | Val Loss={val_loss:.4f} | Val Macro F1={val_f1:.3f}"
+            f"Ep {epoch}: Train={tr_loss:.4f} | Val={val_loss:.4f} | Val F1={val_f1:.3f} "
+            f"[★ Best Checkpoint: Ep {best_ep} ({best_val_loss:.4f})]"
         )
 
-    def _on_training_finished(self, run_dir: str, best_val_loss: float):
+    def _on_training_finished(self, run_dir: str, best_val_loss: float, best_epoch: int, stopped_early: bool):
         self.start_train_btn.setEnabled(True)
         self.stop_train_btn.setEnabled(False)
         self.train_progress.setValue(100)
-        self.train_status_lbl.setText(f"Done! Saved to: {os.path.basename(run_dir)} (Best Val Loss: {best_val_loss:.4f})")
-        self.ai_log.append(f"[Training Complete] Model saved to:\n{run_dir}\nBest Val Loss: {best_val_loss:.4f}\n")
+        stop_tag = f"Early Stopped on Plateau -> Kept Epoch {best_epoch}" if stopped_early else f"Best Epoch {best_epoch}"
+        self.train_status_lbl.setText(
+            f"Done! {stop_tag} (Best Val Loss: {best_val_loss:.4f}) in {os.path.basename(run_dir)}"
+        )
+        self.ai_log.append(
+            f"[Training Complete] {stop_tag}\nSaved best_model.pt (Val Loss: {best_val_loss:.4f}) to:\n{run_dir}\n"
+        )
         self.refresh_trained_models_list()
 
     def _on_training_failed(self, err_msg: str):
@@ -856,9 +911,13 @@ class EPGAnnotationSuite(QMainWindow):
             try:
                 with open(cfg_path, "r", encoding="utf-8") as f:
                     cfg = json.load(f)
+                best_ep = cfg.get("best_epoch", "?")
+                best_vloss = cfg.get("best_val_loss", "?")
+                best_vf1 = cfg.get("best_val_macro_f1", "?")
                 self.model_info_lbl.setText(
+                    f"Checkpoint: best_model.pt (Epoch {best_ep} | Val Loss: {best_vloss} | Val F1: {best_vf1})\n"
                     f"Arch: {cfg.get('architecture')} | Window: {cfg.get('window_samples')} | "
-                    f"Recordings: {cfg.get('num_paired_recordings')} | Train Windows: {cfg.get('train_windows')}"
+                    f"Recordings: {cfg.get('num_paired_recordings')}"
                 )
             except Exception:
                 pass
@@ -869,7 +928,10 @@ class EPGAnnotationSuite(QMainWindow):
             return
         ckpt_path = self.trained_model_combo.currentData()
         fallback_arch = self.train_arch_combo.currentData()
-        self.ai_log.append("[Inference] Running model segmentation on current signal...")
+        use_viterbi = self.viterbi_grammar_chk.isChecked()
+        self.ai_log.append(
+            f"[Inference] Running best_model.pt (Viterbi Grammar={use_viterbi}) on current signal..."
+        )
 
         self.inf_worker = InferenceWorkerThread(
             voltage=self.volt_data,
@@ -877,7 +939,8 @@ class EPGAnnotationSuite(QMainWindow):
             time_offset_sec=self.time_offset_sec,
             ckpt_path=ckpt_path,
             fallback_arch=fallback_arch,
-            min_duration_sec=self.min_bout_spin.value()
+            min_duration_sec=self.min_bout_spin.value(),
+            use_viterbi_grammar=use_viterbi
         )
         self.inf_worker.finished_inference.connect(self._on_ai_inference_complete)
         self.inf_worker.failed_inference.connect(lambda e: QMessageBox.critical(self, "Inference Error", e))
@@ -905,6 +968,7 @@ class EPGAnnotationSuite(QMainWindow):
             cfg = payload.get("config", {})
             arch = payload.get("arch", cfg.get("architecture", "context_unet"))
             win_samples = int(cfg.get("window_samples", 4096))
+            use_viterbi = self.viterbi_grammar_chk.isChecked()
 
             files = sorted([
                 f for f in os.listdir(target_dir)
@@ -918,7 +982,9 @@ class EPGAnnotationSuite(QMainWindow):
                     t_arr, v_arr = EPGFileHandler.load_stitched_sequence(seq_paths, fs=self.fs)
                 else:
                     t_arr, v_arr = EPGFileHandler.load_signal(fpath, fs=self.fs)
-                dense = run_sliding_inference(model, v_arr, arch=arch, fs=self.fs, window_samples=win_samples)
+                dense = run_sliding_inference(
+                    model, v_arr, arch=arch, fs=self.fs, window_samples=win_samples, use_viterbi_grammar=use_viterbi
+                )
                 pts = EPGFileHandler.dense_labels_to_points(
                     dense, v_arr, fs=self.fs, min_duration_sec=self.min_bout_spin.value()
                 )
@@ -987,7 +1053,6 @@ class EPGAnnotationSuite(QMainWindow):
         max_t = float(self.time_data[-1])
         total_span = max(1.0, max_t - min_t)
 
-        # Decimate overview curve slightly if > 500k samples so overview bar stays instant on 8h traces
         step = max(1, len(self.time_data) // 180000)
         self.overview_curve.setData(self.time_data[::step], self.volt_data[::step])
         self.main_curve.setData(self.time_data, self.volt_data)
@@ -1090,7 +1155,6 @@ class EPGAnnotationSuite(QMainWindow):
         self.view_region.setRegion([rmin, rmax])
         self.view_region.blockSignals(False)
 
-        # Update hour indicator based on current view center when stitched
         if self.stitch_all_hours and len(self.hourly_files) > 1:
             center_hr = int(np.clip(((rmin + rmax) * 0.5) // 3600.0, 0, len(self.hourly_files) - 1))
             self.current_hour_idx = center_hr
@@ -1217,7 +1281,6 @@ class EPGAnnotationSuite(QMainWindow):
             self.ana_table.setItem(i, 2, QTableWidgetItem(f"{pt.time_sec:.2f}"))
             self.ana_table.setItem(i, 3, QTableWidgetItem(f"{dur:.2f}"))
 
-            # Only draw plot overlays for markers within the loaded signal span
             if pt.code not in END_CODES and len(self.time_data) > 0 and min_t <= pt.time_sec <= max_t:
                 c = QColor(spec["color"])
                 c.setAlpha(40)
@@ -1343,7 +1406,6 @@ class EPGAnnotationSuite(QMainWindow):
             dir_name = os.path.dirname(path) or "."
             base_only = os.path.basename(base_no_ext)
 
-            # Match .ANA file case-insensitively in the same directory
             loaded_ana = False
             if os.path.isdir(dir_name):
                 for fname in os.listdir(dir_name):
