@@ -10,7 +10,12 @@ wheels/
 .venv
 
 # epgData files
-epgData/
+epgData/**/*.ANA
+epgData/**/*.D[0-9][0-9]
+epgData/**/*.txt
+epgData/**/*.aq8
+
 
 # Models
 models/
+

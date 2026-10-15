@@ -1,0 +1,2 @@
+# Data Directory.
+This is where you can place your EPG data. For model training, place your .ANA and .D0x files in this directory directly; in future updates we will use subdirectories for ANA vs recording files to keep it neat.
