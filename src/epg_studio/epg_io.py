@@ -6,20 +6,22 @@ from dataclasses import dataclass
 from typing import List, Dict, Tuple
 
 # Standard Stylet+ Waveform Codes & Color Palette
+# Supports Code 8 (and alias 3) for 'pd', and Code 12 (and alias 99) for 'End'
 WAVEFORM_SPECS: Dict[int, Dict[str, str]] = {
-    1: {"name": "NP", "desc": "Non-probing", "color": "#9E9E9E", "key": "1"},
-    2: {"name": "C",  "desc": "Pathway phase", "color": "#42A5F5", "key": "2"},
-    3: {"name": "pd", "desc": "Potential drop (intracellular)", "color": "#FFA726", "key": "3"},
-    4: {"name": "E1", "desc": "Phloem salivation", "color": "#AB47BC", "key": "4"},
-    5: {"name": "E2", "desc": "Phloem ingestion", "color": "#66BB6A", "key": "5"},
-    6: {"name": "F",  "desc": "Derailed stylet mechanics", "color": "#EF5350", "key": "6"},
-    7: {"name": "G",  "desc": "Xylem ingestion", "color": "#26C6DA", "key": "7"},
-    99: {"name": "End", "desc": "End of recording", "color": "#FFFFFF", "key": "9"}
+    1:  {"name": "NP",  "desc": "Non-probing", "color": "#9E9E9E", "key": "1"},
+    2:  {"name": "C",   "desc": "Pathway phase", "color": "#42A5F5", "key": "2"},
+    8:  {"name": "pd",  "desc": "Potential drop (intracellular)", "color": "#FFA726", "key": "8"},
+    4:  {"name": "E1",  "desc": "Phloem salivation", "color": "#AB47BC", "key": "4"},
+    5:  {"name": "E2",  "desc": "Phloem ingestion", "color": "#66BB6A", "key": "5"},
+    6:  {"name": "F",   "desc": "Derailed stylet mechanics", "color": "#EF5350", "key": "6"},
+    7:  {"name": "G",   "desc": "Xylem ingestion", "color": "#26C6DA", "key": "7"},
+    12: {"name": "End", "desc": "End of recording", "color": "#FFFFFF", "key": "9"}
 }
 
+END_CODES = {12, 99}
 NAME_TO_CODE = {v["name"].lower(): k for k, v in WAVEFORM_SPECS.items()}
-CODE_TO_IDX = {1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}
-IDX_TO_CODE = {v: k for k, v in CODE_TO_IDX.items()}
+CODE_TO_IDX = {1: 0, 2: 1, 8: 2, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}
+IDX_TO_CODE = {0: 1, 1: 2, 2: 8, 3: 4, 4: 5, 5: 6, 6: 7}
 
 
 @dataclass
@@ -31,18 +33,21 @@ class AnnotationPoint:
 
     @property
     def label(self) -> str:
+        if self.code == 3:
+            return "pd"
+        if self.code in END_CODES:
+            return "End"
         return WAVEFORM_SPECS.get(self.code, {"name": f"Code_{self.code}"})["name"]
 
 
 class EPGFileHandler:
-    """Handles loading raw EPG signals (.D0x, .csv, .txt, .dat), hourly sequences, and .ANA files."""
+    """Handles loading raw EPG signals (.D0x, .csv, .txt, .dat), hourly sequences, and Stylet+ .ANA files."""
 
     @staticmethod
     def get_hourly_sequence(filepath: str) -> Tuple[List[str], int, int]:
         """
-        Given a file like 'sample.D01', discovers all sibling hourly files ('sample.D01', 'sample.D02', ...)
-        in the same folder sorted by hour number.
-        Returns: (sorted_filepaths, current_index_in_list, hour_number_1_based)
+        Given a file like '8h_16zt_2023_2_10-ch1.D01', discovers all sibling hourly files
+        ('.D01' through '.D08', etc.) in the same folder sorted by hour number.
         """
         dir_name = os.path.dirname(filepath) or "."
         base_name, ext = os.path.splitext(os.path.basename(filepath))
@@ -79,17 +84,15 @@ class EPGFileHandler:
     @staticmethod
     def _sanitize_voltage_array(v: np.ndarray, fs: int = 100) -> np.ndarray:
         """
-        Cleans non-finite or extreme header-byte float artifacts from binary Stylet+ files
-        so downsampling and STFT spectrograms never overflow.
+        Trims binary Stylet+ file header bytes to exact 1-hour sample count (360,000 at 100 Hz)
+        and removes non-finite float artifacts.
         """
         v = np.asarray(v, dtype=np.float32)
-        # If binary file had a header, trim leading samples so the recording matches standard 1-hour (360,000 samples)
         expected_hour_samples = 3600 * fs
-        if len(v) > expected_hour_samples and (len(v) - expected_hour_samples) < 2048:
+        if len(v) > expected_hour_samples and (len(v) - expected_hour_samples) < 4096:
             v = v[-expected_hour_samples:]
 
-        # Replace any NaN, Inf, or corrupt binary header floats (|v| > 100 mV) with 0.0
-        bad_mask = (~np.isfinite(v)) | (np.abs(v) > 100.0)
+        bad_mask = (~np.isfinite(v)) | (np.abs(v) > 1e5)
         if np.any(bad_mask):
             v = v.copy()
             v[bad_mask] = 0.0
@@ -101,10 +104,7 @@ class EPGFileHandler:
         fs: int = 100,
         time_offset_sec: float = 0.0
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Loads a single EPG signal file (.D01, .D02, ..., .csv, .txt, .dat).
-        Returns (time_array_seconds, voltage_array_mV).
-        """
+        """Loads a single EPG signal file (.D01, .D02, ..., .csv, .txt, .dat)."""
         ext = os.path.splitext(filepath)[1].lower()
 
         if ext in [".csv", ".txt", ".asc", ".dat"]:
@@ -119,23 +119,10 @@ class EPGFileHandler:
             return t, v
 
         elif re.match(r"^\.d\d+$", ext):
-            # Try ASCII numeric parse first
-            try:
-                df = pd.read_csv(filepath, sep=None, engine="python", header=None)
-                df = df.apply(pd.to_numeric, errors="coerce").dropna()
-                if len(df) > 100:
-                    col = 1 if df.shape[1] >= 2 else 0
-                    v = EPGFileHandler._sanitize_voltage_array(df.iloc[:, col].to_numpy(dtype=np.float32), fs=fs)
-                    t = (np.arange(len(v), dtype=np.float32) / float(fs)) + float(time_offset_sec)
-                    return t, v
-            except Exception:
-                pass
-
-            # Binary Stylet+ file load
             with open(filepath, "rb") as f:
                 raw_bytes = f.read()
             rem = len(raw_bytes) % 4
-            raw_floats = np.frombuffer(raw_bytes[rem:], dtype=np.float32).copy()
+            raw_floats = np.frombuffer(raw_bytes[rem:], dtype="<f4").copy()
             v = EPGFileHandler._sanitize_voltage_array(raw_floats, fs=fs)
             t = (np.arange(len(v), dtype=np.float32) / float(fs)) + float(time_offset_sec)
             return t, v
@@ -144,49 +131,94 @@ class EPGFileHandler:
             raise ValueError(f"Unsupported EPG file format: {ext}")
 
     @staticmethod
+    def load_stitched_sequence(filepaths: List[str], fs: int = 100) -> Tuple[np.ndarray, np.ndarray]:
+        """Stitches sequential hourly files (.D01 through .D08) into one continuous multi-hour trace."""
+        v_chunks = []
+        for fpath in filepaths:
+            _, v_part = EPGFileHandler.load_signal(fpath, fs=fs, time_offset_sec=0.0)
+            v_chunks.append(v_part)
+        if not v_chunks:
+            return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
+        v_full = np.concatenate(v_chunks)
+        t_full = np.arange(len(v_full), dtype=np.float32) / float(fs)
+        return t_full, v_full
+
+    @staticmethod
     def load_ana(filepath: str) -> List[AnnotationPoint]:
-        """Reads a Stylet+ .ANA file (supports numeric codes or string labels)."""
+        """
+        Reads a Stylet+ .ANA file. Automatically handles UTF-16 LE (with or without BOM),
+        UTF-8-SIG, and ASCII/CP1252 encodings, plus Stylet+ codes 8 (pd) and 12 (End).
+        """
+        with open(filepath, "rb") as f:
+            raw_bytes = f.read()
+
+        if raw_bytes.startswith(b"\xff\xfe") or raw_bytes.startswith(b"\xfe\xff"):
+            text = raw_bytes.decode("utf-16", errors="ignore")
+        elif b"\x00" in raw_bytes:
+            text = raw_bytes.decode("utf-16-le", errors="ignore")
+        elif raw_bytes.startswith(b"\xef\xbb\xbf"):
+            text = raw_bytes.decode("utf-8-sig", errors="ignore")
+        else:
+            text = raw_bytes.decode("utf-8", errors="ignore")
+
+        # Strip any residual null characters or BOM markers
+        text = text.replace("\x00", "").replace("\ufeff", "")
+
         points: List[AnnotationPoint] = []
-        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                parts = line.strip().split()
-                if len(parts) < 2:
+        for line in text.splitlines():
+            clean_line = line.strip()
+            if not clean_line:
+                continue
+            parts = clean_line.split()
+            if len(parts) < 2:
+                continue
+
+            raw_code, raw_time = parts[0], parts[1]
+            try:
+                code = int(float(raw_code))
+            except ValueError:
+                code = NAME_TO_CODE.get(raw_code.lower(), -1)
+                if code == -1:
                     continue
-                raw_code, raw_time = parts[0], parts[1]
-                try:
-                    code = int(raw_code)
-                except ValueError:
-                    code = NAME_TO_CODE.get(raw_code.lower(), 1)
-                try:
-                    time_sec = float(raw_time.replace(",", "."))
-                    volt = float(parts[2].replace(",", ".")) if len(parts) >= 3 else 0.0
-                    points.append(AnnotationPoint(code=code, time_sec=time_sec, voltage=volt))
-                except ValueError:
-                    continue
+
+            # Unify legacy code 3 -> 8 (pd) and 99 -> 12 (End)
+            if code == 3:
+                code = 8
+            elif code == 99:
+                code = 12
+
+            try:
+                time_sec = float(raw_time.replace(",", "."))
+                volt = float(parts[2].replace(",", ".")) if len(parts) >= 3 else 0.0
+                points.append(AnnotationPoint(code=code, time_sec=time_sec, voltage=volt))
+            except ValueError:
+                continue
+
         return sorted(points, key=lambda p: p.time_sec)
 
     @staticmethod
     def save_ana(filepath: str, points: List[AnnotationPoint], end_time_sec: float) -> None:
-        """Writes annotations in standard Stylet+ tab-delimited .ANA format."""
-        sorted_pts = sorted([p for p in points if p.code != 99], key=lambda x: x.time_sec)
+        """Writes annotations in standard Stylet+ tab-delimited .ANA format (using code 12 for End)."""
+        sorted_pts = sorted([p for p in points if p.code not in END_CODES], key=lambda x: x.time_sec)
         with open(filepath, "w", encoding="utf-8") as f:
             for pt in sorted_pts:
-                f.write(f"{pt.code}\t{pt.time_sec:.2f}\t{pt.voltage:.3f}\n")
-            f.write(f"99\t{end_time_sec:.2f}\t0.000\n")
+                f.write(f"{pt.code}\t{pt.time_sec:.2f}\t{pt.voltage:.0f}\n")
+            f.write(f"12\t{end_time_sec:.1f}\t0\n")
 
     @staticmethod
     def points_to_dense_labels(points: List[AnnotationPoint], n_samples: int, fs: int = 100) -> np.ndarray:
-        """Converts point-onset .ANA markers into a sample-by-sample dense class index array."""
+        """Converts point-onset .ANA markers into a sample-by-sample dense class index array (0..6)."""
         dense = np.zeros(n_samples, dtype=np.int64)
         sorted_pts = sorted(points, key=lambda x: x.time_sec)
         for i, pt in enumerate(sorted_pts):
-            if pt.code == 99:
+            if pt.code in END_CODES:
                 break
             start_idx = max(0, int(round(pt.time_sec * fs)))
             end_sec = sorted_pts[i + 1].time_sec if (i + 1) < len(sorted_pts) else (n_samples / fs)
             end_idx = min(n_samples, int(round(end_sec * fs)))
-            cls_idx = CODE_TO_IDX.get(pt.code, 0)
-            dense[start_idx:end_idx] = cls_idx
+            if end_idx > start_idx:
+                cls_idx = CODE_TO_IDX.get(pt.code, 0)
+                dense[start_idx:end_idx] = cls_idx
         return dense
 
     @staticmethod
@@ -211,5 +243,5 @@ class EPGFileHandler:
             points.append(AnnotationPoint(code=code, time_sec=t_sec, voltage=float(voltage[idx])))
 
         end_t = (len(dense) / float(fs)) + float(time_offset_sec)
-        points.append(AnnotationPoint(code=99, time_sec=end_t, voltage=0.0))
+        points.append(AnnotationPoint(code=12, time_sec=end_t, voltage=0.0))
         return points

@@ -1,13 +1,16 @@
 import sys
 import os
 import json
+from typing import Optional, List, Dict, Tuple, Any
+
 import numpy as np
 from scipy import signal as sp_signal
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QFileDialog, QTableWidget, QTableWidgetItem, QDockWidget,
     QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout,
-    QMessageBox, QHeaderView, QTabWidget, QTextEdit, QSplitter, QInputDialog
+    QMessageBox, QHeaderView, QTabWidget, QTextEdit, QSplitter, QInputDialog,
+    QLineEdit, QProgressBar
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF
 from PyQt6.QtGui import (
@@ -16,15 +19,15 @@ from PyQt6.QtGui import (
 )
 import pyqtgraph as pg
 
-from .epg_io import EPGFileHandler, AnnotationPoint, WAVEFORM_SPECS
-from .models import DiscoCNN1D, EPGUNet1D, ContextEPGNet, run_sliding_inference
+from .epg_io import EPGFileHandler, AnnotationPoint, WAVEFORM_SPECS, END_CODES
+from .models import build_model, load_trained_checkpoint, run_sliding_inference
+from .trainer import discover_paired_recordings, TrainingWorkerThread
 
 
 class DraggableAnnotationFlag(pg.GraphicsObject):
     """
     A small square waveform flag ('NP', 'C', 'pd', etc.) rendered flush to the LEFT
-    of an annotation marker line. Uses an explicit ViewBox pixel-scale QTransform so
-    paint(), shape(), and mapFromScene() match across 100% of the flag square.
+    of an annotation marker line.
     """
     def __init__(
         self,
@@ -37,7 +40,8 @@ class DraggableAnnotationFlag(pg.GraphicsObject):
         self.marker_line = marker_line
         self.suite = suite
 
-        spec = WAVEFORM_SPECS.get(pt.code, {"name": str(pt.code), "color": "#FFFFFF"})
+        lookup_code = 8 if pt.code == 3 else (12 if pt.code in END_CODES else pt.code)
+        spec = WAVEFORM_SPECS.get(lookup_code, {"name": str(pt.code), "color": "#FFFFFF"})
         self.label_text = spec["name"]
         self.color_hex = spec["color"]
 
@@ -51,12 +55,10 @@ class DraggableAnnotationFlag(pg.GraphicsObject):
         self.setZValue(60)
 
         self.font = QFont("Segoe UI", 9, QFont.Weight.Bold)
-        # 32x24 px square sitting immediately to the left of x=0 (the vertical marker line)
         self.flag_rect = QRectF(-32.0, -12.0, 32.0, 24.0)
         self._sync_pixel_scale()
 
     def _sync_pixel_scale(self):
-        """Scales 1 local flag unit to 1 screen pixel (+X right, +Y down) inside the ViewBox."""
         vb = self.suite.main_plot.plotItem.vb
         if vb is None:
             return
@@ -65,7 +67,6 @@ class DraggableAnnotationFlag(pg.GraphicsObject):
             self.setTransform(QTransform.fromScale(float(dx_px), -float(dy_px)))
 
     def viewTransformChanged(self):
-        """Automatically called by PyQtGraph whenever the plot pans, zooms, or resizes."""
         self._sync_pixel_scale()
 
     def boundingRect(self) -> QRectF:
@@ -132,77 +133,103 @@ class DraggableAnnotationFlag(pg.GraphicsObject):
         )
 
 
-class AIWorkerThread(QThread):
-    """Background worker for running PyTorch EPG segmentation without locking the GUI."""
+class InferenceWorkerThread(QThread):
     finished_inference = pyqtSignal(list, str)
+    failed_inference = pyqtSignal(str)
 
-    def __init__(self, arch: str, voltage: np.ndarray, fs: int = 100, time_offset_sec: float = 0.0):
+    def __init__(
+        self,
+        voltage: np.ndarray,
+        fs: int = 100,
+        time_offset_sec: float = 0.0,
+        ckpt_path: Optional[str] = None,
+        fallback_arch: str = "context_unet",
+        min_duration_sec: float = 1.0
+    ):
         super().__init__()
-        self.arch = arch
         self.voltage = voltage
         self.fs = fs
         self.time_offset_sec = time_offset_sec
+        self.ckpt_path = ckpt_path
+        self.fallback_arch = fallback_arch
+        self.min_duration_sec = min_duration_sec
 
     def run(self):
-        if self.arch == "disco_cnn":
-            model = DiscoCNN1D(num_classes=7)
-        elif self.arch == "unet1d":
-            model = EPGUNet1D(num_classes=7)
-        else:
-            model = ContextEPGNet(num_classes=7)
+        try:
+            if self.ckpt_path and os.path.isfile(self.ckpt_path):
+                model, payload = load_trained_checkpoint(self.ckpt_path)
+                cfg = payload.get("config", {})
+                arch = payload.get("arch", cfg.get("architecture", self.fallback_arch))
+                win_samples = int(cfg.get("window_samples", 4096))
+                model_label = f"{os.path.basename(os.path.dirname(self.ckpt_path))} ({arch})"
+            else:
+                arch = self.fallback_arch
+                model = build_model(arch, num_classes=7)
+                win_samples = 4096
+                model_label = f"Untrained {arch}"
 
-        dense_preds = run_sliding_inference(model, self.voltage, arch=self.arch, fs=self.fs)
-        points = EPGFileHandler.dense_labels_to_points(
-            dense_preds,
-            self.voltage,
-            fs=self.fs,
-            min_duration_sec=2.0,
-            time_offset_sec=self.time_offset_sec
-        )
-        self.finished_inference.emit(points, self.arch)
+            dense_preds = run_sliding_inference(
+                model, self.voltage, arch=arch, fs=self.fs, window_samples=win_samples
+            )
+            points = EPGFileHandler.dense_labels_to_points(
+                dense_preds,
+                self.voltage,
+                fs=self.fs,
+                min_duration_sec=self.min_duration_sec,
+                time_offset_sec=self.time_offset_sec
+            )
+            self.finished_inference.emit(points, model_label)
+        except Exception as exc:
+            self.failed_inference.emit(str(exc))
 
 
 class EPGAnnotationSuite(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("EPG-Studio: Electrical Penetration Graph Annotation & AI Suite")
-        self.resize(1560, 930)
+        self.setWindowTitle("EPG-Studio: SLEAP-Style Annotation, Training & Inference Suite")
+        self.resize(1600, 940)
 
-        # Signal & Recording State
         self.fs: int = 100
-        self.cumulative_hour_time: bool = False
+        self.stitch_all_hours: bool = True
         self.time_offset_sec: float = 0.0
-
-        # Default annotation target is the Static Click Cursor ("static" vs "hover")
         self.annotation_cursor_mode: str = "static"
 
         self.time_data = np.array([], dtype=np.float32)
         self.volt_data = np.array([], dtype=np.float32)
         self.annotations: list[AnnotationPoint] = []
 
-        # Overlay plot items for annotations
         self.region_items: list[pg.LinearRegionItem] = []
         self.marker_lines: list[pg.InfiniteLine] = []
         self.flag_items: list[DraggableAnnotationFlag] = []
         self._pt_to_region_idx: dict[int, int] = {}
 
-        # Cursors: Hover Crosshair + Static Clicked Cursor
         self.cursor_time_sec: float = 0.0
         self.static_cursor_time_sec: float = 0.0
 
-        # Hourly File Sequence State (.D01 -> .D02 -> .D03 ...)
         self.current_file_path: str = ""
         self.hourly_files: list[str] = []
         self.current_hour_idx: int = 0
         self.current_hour_num: int = 1
 
-        # Default data directory: ./epgData
         self.data_dir = os.path.join(os.getcwd(), "epgData")
+        self.models_dir = os.path.join(os.getcwd(), "models")
         os.makedirs(self.data_dir, exist_ok=True)
+        os.makedirs(self.models_dir, exist_ok=True)
+
+        # Training curve history for live Torch plot
+        self.batch_steps_x: list[float] = []
+        self.batch_loss_y: list[float] = []
+        self.train_epochs_x: list[int] = []
+        self.train_loss_y: list[float] = []
+        self.val_loss_y: list[float] = []
+        self.val_f1_y: list[float] = []
+        self.train_worker: Optional[TrainingWorkerThread] = None
 
         pg.setConfigOptions(antialias=False, useOpenGL=False)
         self._build_ui()
         self._build_menu_and_shortcuts()
+        self.refresh_dataset_summary()
+        self.refresh_trained_models_list()
 
     def _build_ui(self):
         main_container = QWidget()
@@ -210,7 +237,6 @@ class EPGAnnotationSuite(QMainWindow):
         main_vlayout.setContentsMargins(6, 6, 6, 6)
         self.setCentralWidget(main_container)
 
-        # Top Control Toolbar
         toolbar_layout = QHBoxLayout()
 
         open_btn = QPushButton("Open EPG File (epgData/)")
@@ -218,9 +244,8 @@ class EPGAnnotationSuite(QMainWindow):
         open_btn.clicked.connect(self.open_signal_dialog)
         toolbar_layout.addWidget(open_btn)
 
-        # Hourly Navigation Controls (.D01 <-> .D02 <-> .D03)
         self.prev_hour_btn = QPushButton("◀ Prev Hour")
-        self.prev_hour_btn.setToolTip("Load previous hour file in sequence (Ctrl+Left)")
+        self.prev_hour_btn.setToolTip("Jump to previous hour block (Ctrl+Left)")
         self.prev_hour_btn.setEnabled(False)
         self.prev_hour_btn.clicked.connect(self.load_prev_hour)
         toolbar_layout.addWidget(self.prev_hour_btn)
@@ -230,7 +255,7 @@ class EPGAnnotationSuite(QMainWindow):
         toolbar_layout.addWidget(self.hour_status_label)
 
         self.next_hour_btn = QPushButton("Next Hour ▶")
-        self.next_hour_btn.setToolTip("Load next hour file in sequence, e.g. .D02 -> .D03 (Ctrl+Right)")
+        self.next_hour_btn.setToolTip("Jump to next hour block (Ctrl+Right)")
         self.next_hour_btn.setEnabled(False)
         self.next_hour_btn.clicked.connect(self.load_next_hour)
         toolbar_layout.addWidget(self.next_hour_btn)
@@ -241,7 +266,6 @@ class EPGAnnotationSuite(QMainWindow):
 
         toolbar_layout.addStretch()
 
-        # Bounded Y-Axis Controls (Default -5 mV to 5 mV)
         toolbar_layout.addWidget(QLabel("Y-Min (mV):"))
         self.ymin_spin = QDoubleSpinBox()
         self.ymin_spin.setRange(-100.0, 100.0)
@@ -258,7 +282,6 @@ class EPGAnnotationSuite(QMainWindow):
         self.ymax_spin.valueChanged.connect(self._apply_y_bounds)
         toolbar_layout.addWidget(self.ymax_spin)
 
-        # Spectrogram Snapshot Controls
         toolbar_layout.addWidget(QLabel("Spectrogram:"))
         self.spec_mode_combo = QComboBox()
         self.spec_mode_combo.addItem("Current View Window", "view")
@@ -275,7 +298,6 @@ class EPGAnnotationSuite(QMainWindow):
 
         main_vlayout.addLayout(toolbar_layout)
 
-        # Vertical Plot Splitter
         central_splitter = QSplitter(Qt.Orientation.Vertical)
         main_vlayout.addWidget(central_splitter)
 
@@ -304,7 +326,7 @@ class EPGAnnotationSuite(QMainWindow):
 
         # 2. Main Signal Trace Plot
         self.main_plot = pg.PlotWidget(
-            title="EPG Signal Trace — Click to Place Static Cursor | Press [1-7] to Annotate | Drag Flag Squares to Fine-Tune"
+            title="EPG Signal Trace — Click to Place Static Cursor | Keys [1,2,4,5,6,7,8] Annotate | Drag Flag Squares"
         )
         self.main_plot.getAxis("bottom").enableAutoSIPrefix(False)
         self.main_plot.getAxis("left").enableAutoSIPrefix(False)
@@ -319,7 +341,6 @@ class EPGAnnotationSuite(QMainWindow):
         self.main_curve.setDownsampling(auto=True, method="peak")
         self.main_curve.setClipToView(True)
 
-        # Dynamic Hover Cursor (Yellow dashed line)
         self.vline = pg.InfiniteLine(
             angle=90, movable=False, pen=pg.mkPen("#FFEB3B", width=1, style=Qt.PenStyle.DashLine)
         )
@@ -328,7 +349,6 @@ class EPGAnnotationSuite(QMainWindow):
         self.vline.setAcceptHoverEvents(False)
         self.main_plot.addItem(self.vline, ignoreBounds=True)
 
-        # Static Pinned Click Cursor (Solid Cyan line with seconds label near bottom)
         self.static_vline = pg.InfiniteLine(
             angle=90,
             movable=False,
@@ -370,14 +390,19 @@ class EPGAnnotationSuite(QMainWindow):
         central_splitter.addWidget(self.spec_plot)
         central_splitter.setSizes([115, 510, 260])
 
-        # 4. Right Dock: Controls, .ANA Table & AI Workflows
-        dock = QDockWidget("Annotation & AI Workflow Control", self)
+        # 4. Right Dock: SLEAP-Style 3-Pillar Workflow
+        dock = QDockWidget("SLEAP-Style EPG Workflow: Annotate • Train • Inference", self)
+        dock.setMinimumWidth(460)
         dock.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea | Qt.DockWidgetArea.LeftDockWidgetArea)
-        dock_tabs = QTabWidget()
-        dock.setWidget(dock_tabs)
+        self.dock_tabs = QTabWidget()
+        dock.setWidget(self.dock_tabs)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
 
-        # Tab A: Annotations
+        self._build_annotate_tab()
+        self._build_train_tab()
+        self._build_inference_tab()
+
+    def _build_annotate_tab(self):
         ana_tab = QWidget()
         ana_layout = QVBoxLayout(ana_tab)
 
@@ -387,7 +412,7 @@ class EPGAnnotationSuite(QMainWindow):
 
         btn_row = QHBoxLayout()
         for code, spec in WAVEFORM_SPECS.items():
-            if code == 99:
+            if code in END_CODES:
                 continue
             btn = QPushButton(f"[{spec['key']}] {spec['name']}")
             btn.setStyleSheet(f"background-color: {spec['color']}; color: black; font-weight: bold;")
@@ -408,72 +433,209 @@ class EPGAnnotationSuite(QMainWindow):
         io_row = QHBoxLayout()
         load_ana_btn = QPushButton("Load .ANA")
         load_ana_btn.clicked.connect(self.load_ana_dialog)
-        save_ana_btn = QPushButton("Save .ANA")
+        save_ana_btn = QPushButton("Save .ANA (Ctrl+S)")
+        save_ana_btn.setStyleSheet("font-weight: bold;")
         save_ana_btn.clicked.connect(self.save_ana_dialog)
         io_row.addWidget(load_ana_btn)
         io_row.addWidget(save_ana_btn)
         ana_layout.addLayout(io_row)
-        dock_tabs.addTab(ana_tab, ".ANA Annotations")
 
-        # Tab B: AI Model Configuration & Execution
-        ai_tab = QWidget()
-        ai_layout = QVBoxLayout(ai_tab)
+        self.dock_tabs.addTab(ana_tab, "1. Annotate (.ANA)")
 
-        proj_group = QGroupBox("AI Project & Architecture Configuration")
-        form = QFormLayout(proj_group)
+    def _build_train_tab(self):
+        train_tab = QWidget()
+        layout = QVBoxLayout(train_tab)
 
-        self.arch_combo = QComboBox()
-        self.arch_combo.addItem("ContextEPGNet (1D U-Net + Transformer Context)", "context_unet")
-        self.arch_combo.addItem("EPGUNet1D (Dense Sample Segmentation)", "unet1d")
-        self.arch_combo.addItem("DiscoCNN1D (DiscoEPG 1024-step Window CNN)", "disco_cnn")
-        form.addRow("Architecture:", self.arch_combo)
+        dir_group = QGroupBox("1. Dataset & Model Run Directories")
+        dir_form = QFormLayout(dir_group)
+
+        data_row = QHBoxLayout()
+        self.train_data_edit = QLineEdit(self.data_dir)
+        data_browse_btn = QPushButton("Browse...")
+        data_browse_btn.clicked.connect(self.browse_training_data_dir)
+        data_row.addWidget(self.train_data_edit)
+        data_row.addWidget(data_browse_btn)
+        dir_form.addRow("Data Folder:", data_row)
+
+        self.dataset_summary_lbl = QLabel("Scanning epgData/ for paired .D0x + .ANA files...")
+        self.dataset_summary_lbl.setStyleSheet("color: #81C784; font-weight: bold;")
+        self.dataset_summary_lbl.setWordWrap(True)
+        dir_form.addRow("Discovered:", self.dataset_summary_lbl)
+
+        models_row = QHBoxLayout()
+        self.models_dir_edit = QLineEdit(self.models_dir)
+        models_browse_btn = QPushButton("Browse...")
+        models_browse_btn.clicked.connect(self.browse_models_output_dir)
+        models_row.addWidget(self.models_dir_edit)
+        models_row.addWidget(models_browse_btn)
+        dir_form.addRow("Models Dir:", models_row)
+
+        self.model_name_edit = QLineEdit("r_padi_run1")
+        self.model_name_edit.setPlaceholderText("e.g. r_padi_wheat_v1")
+        dir_form.addRow("Model Run Name:", self.model_name_edit)
+
+        layout.addWidget(dir_group)
+
+        hp_group = QGroupBox("2. Architecture & Training Hyperparameters")
+        hp_form = QFormLayout(hp_group)
+
+        self.train_arch_combo = QComboBox()
+        self.train_arch_combo.addItem("ContextEPGNet (1D U-Net + Transformer Context)", "context_unet")
+        self.train_arch_combo.addItem("EPGUNet1D (Dense Sample Segmentation)", "unet1d")
+        self.train_arch_combo.addItem("DiscoCNN1D (DiscoEPG 1024-sample Window Classifier)", "disco_cnn")
+        hp_form.addRow("Model Type:", self.train_arch_combo)
+
+        self.val_split_spin = QDoubleSpinBox()
+        self.val_split_spin.setRange(0.05, 0.50)
+        self.val_split_spin.setSingleStep(0.05)
+        self.val_split_spin.setDecimals(2)
+        self.val_split_spin.setValue(0.20)
+        hp_form.addRow("Validation Split:", self.val_split_spin)
 
         self.win_spin = QSpinBox()
-        self.win_spin.setRange(256, 60000)
-        self.win_spin.setSingleStep(256)
-        self.win_spin.setValue(1024)
-        form.addRow("Window / Token Size:", self.win_spin)
+        self.win_spin.setRange(512, 60000)
+        self.win_spin.setSingleStep(512)
+        self.win_spin.setValue(4096)
+        hp_form.addRow("Window Samples:", self.win_spin)
+
+        ep_batch_row = QHBoxLayout()
+        self.epochs_spin = QSpinBox()
+        self.epochs_spin.setRange(1, 500)
+        self.epochs_spin.setValue(25)
+        self.batch_spin = QSpinBox()
+        self.batch_spin.setRange(1, 128)
+        self.batch_spin.setValue(16)
+        ep_batch_row.addWidget(QLabel("Epochs:"))
+        ep_batch_row.addWidget(self.epochs_spin)
+        ep_batch_row.addWidget(QLabel("Batch Size:"))
+        ep_batch_row.addWidget(self.batch_spin)
+        hp_form.addRow("Schedule:", ep_batch_row)
 
         self.lr_spin = QDoubleSpinBox()
         self.lr_spin.setDecimals(5)
+        self.lr_spin.setRange(0.00001, 0.1)
+        self.lr_spin.setSingleStep(0.0005)
         self.lr_spin.setValue(0.001)
-        form.addRow("Learning Rate:", self.lr_spin)
+        hp_form.addRow("Learning Rate:", self.lr_spin)
 
-        ai_layout.addWidget(proj_group)
+        layout.addWidget(hp_group)
 
-        gen_proj_btn = QPushButton("Export DiscoEPG Project Config (.json)")
-        gen_proj_btn.clicked.connect(self.generate_ai_project_config)
-        ai_layout.addWidget(gen_proj_btn)
+        ctrl_row = QHBoxLayout()
+        self.start_train_btn = QPushButton("▶ Start PyTorch Training Session")
+        self.start_train_btn.setStyleSheet(
+            "background-color: #4CAF50; color: black; font-weight: bold; padding: 7px;"
+        )
+        self.start_train_btn.clicked.connect(self.start_training_session)
+        ctrl_row.addWidget(self.start_train_btn)
 
-        run_ai_btn = QPushButton("Run AI Segmentation on Signal")
-        run_ai_btn.setStyleSheet("background-color: #66BB6A; color: black; font-weight: bold; padding: 6px;")
-        run_ai_btn.clicked.connect(self.trigger_ai_inference)
-        ai_layout.addWidget(run_ai_btn)
+        self.stop_train_btn = QPushButton("■ Stop Early")
+        self.stop_train_btn.setStyleSheet("background-color: #EF5350; color: black; font-weight: bold; padding: 7px;")
+        self.stop_train_btn.setEnabled(False)
+        self.stop_train_btn.clicked.connect(self.stop_training_session)
+        ctrl_row.addWidget(self.stop_train_btn)
+        layout.addLayout(ctrl_row)
+
+        self.train_progress = QProgressBar()
+        self.train_progress.setValue(0)
+        layout.addWidget(self.train_progress)
+
+        self.train_status_lbl = QLabel("Ready to train.")
+        self.train_status_lbl.setStyleSheet("color: #B0BEC5;")
+        self.train_status_lbl.setWordWrap(True)
+        layout.addWidget(self.train_status_lbl)
+
+        # Live PyQtGraph Torch Loss Monitor
+        self.loss_plot = pg.PlotWidget(title="Live PyTorch Training Monitor (Batch Loss • Epoch Loss • Val F1)")
+        self.loss_plot.setMinimumHeight(210)
+        self.loss_plot.setLabel("bottom", "Epoch")
+        self.loss_plot.setLabel("left", "Loss / F1 Score")
+        self.loss_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.loss_plot.addLegend(offset=(10, 10))
+
+        self.batch_loss_curve = self.loss_plot.plot(
+            pen=pg.mkPen(QColor(41, 182, 246, 130), width=1.2), name="Live Batch Loss"
+        )
+        self.train_loss_curve = self.loss_plot.plot(
+            pen=pg.mkPen("#29B6F6", width=2.2), symbol="o", symbolSize=6, symbolBrush="#29B6F6", name="Train Loss"
+        )
+        self.val_loss_curve = self.loss_plot.plot(
+            pen=pg.mkPen("#FFA726", width=2.2), symbol="s", symbolSize=6, symbolBrush="#FFA726", name="Val Loss"
+        )
+        self.val_f1_curve = self.loss_plot.plot(
+            pen=pg.mkPen("#66BB6A", width=2, style=Qt.PenStyle.DashLine),
+            symbol="t", symbolSize=6, symbolBrush="#66BB6A", name="Val Macro F1"
+        )
+        layout.addWidget(self.loss_plot)
+
+        self.dock_tabs.addTab(train_tab, "2. Train Model")
+
+    def _build_inference_tab(self):
+        inf_tab = QWidget()
+        layout = QVBoxLayout(inf_tab)
+
+        sel_group = QGroupBox("Select Trained Model Run (from models/)")
+        sel_layout = QVBoxLayout(sel_group)
+
+        combo_row = QHBoxLayout()
+        self.trained_model_combo = QComboBox()
+        self.trained_model_combo.currentIndexChanged.connect(self._on_selected_model_changed)
+        combo_row.addWidget(self.trained_model_combo, stretch=1)
+
+        refresh_btn = QPushButton("↻ Refresh")
+        refresh_btn.clicked.connect(self.refresh_trained_models_list)
+        combo_row.addWidget(refresh_btn)
+        sel_layout.addLayout(combo_row)
+
+        self.model_info_lbl = QLabel("No trained models found in models/ yet.")
+        self.model_info_lbl.setWordWrap(True)
+        self.model_info_lbl.setStyleSheet("color: #81D4FA; font-size: 11px;")
+        sel_layout.addWidget(self.model_info_lbl)
+
+        min_dur_row = QHBoxLayout()
+        min_dur_row.addWidget(QLabel("Min Bout Duration Filter (s):"))
+        self.min_bout_spin = QDoubleSpinBox()
+        self.min_bout_spin.setRange(0.1, 30.0)
+        self.min_bout_spin.setSingleStep(0.5)
+        self.min_bout_spin.setValue(1.0)
+        min_dur_row.addWidget(self.min_bout_spin)
+        sel_layout.addLayout(min_dur_row)
+
+        layout.addWidget(sel_group)
+
+        run_curr_btn = QPushButton("▶ Run Inference on Currently Loaded Signal")
+        run_curr_btn.setStyleSheet(
+            "background-color: #29B6F6; color: black; font-weight: bold; padding: 8px;"
+        )
+        run_curr_btn.clicked.connect(self.trigger_ai_inference_on_current)
+        layout.addWidget(run_curr_btn)
+
+        batch_btn = QPushButton("⚡ Batch Predict Folder of EPG Files -> Save .ANA Files...")
+        batch_btn.setStyleSheet("font-weight: bold; padding: 6px;")
+        batch_btn.clicked.connect(self.run_batch_folder_inference)
+        layout.addWidget(batch_btn)
 
         self.ai_log = QTextEdit()
         self.ai_log.setReadOnly(True)
-        self.ai_log.setPlaceholderText("AI workflow logs will display here...")
-        ai_layout.addWidget(self.ai_log)
+        self.ai_log.setPlaceholderText("Training & Inference logs will appear here...")
+        layout.addWidget(self.ai_log)
 
-        dock_tabs.addTab(ai_tab, "AI Workflows")
+        self.dock_tabs.addTab(inf_tab, "3. Inference")
 
     def _build_menu_and_shortcuts(self):
         menubar = self.menuBar()
 
-        # File Menu
         file_menu = menubar.addMenu("&File")
-
         open_act = QAction("Open Raw EPG (epgData/)...", self)
         open_act.setShortcut(QKeySequence.StandardKey.Open)
         open_act.triggered.connect(self.open_signal_dialog)
         file_menu.addAction(open_act)
 
-        prev_hr_act = QAction("Previous Hour Recording (.D0x)", self)
+        prev_hr_act = QAction("Previous Hour Block (.D0x)", self)
         prev_hr_act.setShortcut(QKeySequence("Ctrl+Left"))
         prev_hr_act.triggered.connect(self.load_prev_hour)
         file_menu.addAction(prev_hr_act)
 
-        next_hr_act = QAction("Next Hour Recording (.D0x)", self)
+        next_hr_act = QAction("Next Hour Block (.D0x)", self)
         next_hr_act.setShortcut(QKeySequence("Ctrl+Right"))
         next_hr_act.triggered.connect(self.load_next_hour)
         file_menu.addAction(next_hr_act)
@@ -489,7 +651,6 @@ class EPGAnnotationSuite(QMainWindow):
         save_act.triggered.connect(self.save_ana_dialog)
         file_menu.addAction(save_act)
 
-        # Options / Settings Menu
         options_menu = menubar.addMenu("&Options")
 
         fs_act = QAction(f"Set Sampling Rate (Current: {self.fs} Hz)...", self)
@@ -513,24 +674,264 @@ class EPGAnnotationSuite(QMainWindow):
 
         options_menu.addSeparator()
 
-        self.cum_time_act = QAction("Use Cumulative Hour Time Offset (.D02 starts at 3600s)", self)
-        self.cum_time_act.setCheckable(True)
-        self.cum_time_act.setChecked(self.cumulative_hour_time)
-        self.cum_time_act.triggered.connect(self.toggle_cumulative_hour_time)
-        options_menu.addAction(self.cum_time_act)
+        self.stitch_act = QAction("Stitch All Hourly Files (.D01–.D08) Into Continuous Multi-Hour Trace", self)
+        self.stitch_act.setCheckable(True)
+        self.stitch_act.setChecked(self.stitch_all_hours)
+        self.stitch_act.triggered.connect(self.toggle_stitch_all_hours)
+        options_menu.addAction(self.stitch_act)
 
-        # Hotkeys 1-7 & 9 for point annotations
         for code, spec in WAVEFORM_SPECS.items():
             shortcut_act = QAction(f"Annotate {spec['name']}", self)
             shortcut_act.setShortcut(QKeySequence(spec["key"]))
             shortcut_act.triggered.connect(lambda checked, c=code: self.add_annotation_at_active_cursor(c))
             self.addAction(shortcut_act)
 
-        # Hotkey 'S' to capture Spectrogram Snapshot
+        # Also bind key '3' as a convenient shortcut for 'pd' (Stylet+ code 8)
+        pd_alias_act = QAction("Annotate pd (Key 3 alias)", self)
+        pd_alias_act.setShortcut(QKeySequence("3"))
+        pd_alias_act.triggered.connect(lambda: self.add_annotation_at_active_cursor(8))
+        self.addAction(pd_alias_act)
+
         spec_shortcut = QAction("Take Spectrogram Snapshot", self)
         spec_shortcut.setShortcut(QKeySequence("S"))
         spec_shortcut.triggered.connect(self.take_spectrogram_snapshot)
         self.addAction(spec_shortcut)
+
+    # --- Training & SLEAP-Style Directory Management ---
+
+    def browse_training_data_dir(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select Training Data Folder", self.train_data_edit.text())
+        if folder:
+            self.train_data_edit.setText(folder)
+            self.data_dir = folder
+            self.refresh_dataset_summary()
+
+    def browse_models_output_dir(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select Models Output Directory", self.models_dir_edit.text())
+        if folder:
+            self.models_dir_edit.setText(folder)
+            self.models_dir = folder
+            self.refresh_trained_models_list()
+
+    def refresh_dataset_summary(self):
+        folder = self.train_data_edit.text().strip()
+        paired = discover_paired_recordings(folder)
+        if not paired:
+            self.dataset_summary_lbl.setText("0 paired recordings found (Need matching .D01/.csv + valid .ANA)")
+            self.dataset_summary_lbl.setStyleSheet("color: #FFB74D; font-weight: bold;")
+        else:
+            total_pts = sum(p.num_transitions for p in paired)
+            names_preview = ", ".join(p.base_name for p in paired[:3])
+            if len(paired) > 3:
+                names_preview += ", ..."
+            self.dataset_summary_lbl.setText(
+                f"{len(paired)} paired recording(s) ({total_pts:,} total .ANA markers) [{names_preview}]"
+            )
+            self.dataset_summary_lbl.setStyleSheet("color: #81C784; font-weight: bold;")
+
+    def start_training_session(self):
+        data_folder = self.train_data_edit.text().strip()
+        models_folder = self.models_dir_edit.text().strip()
+        run_name = self.model_name_edit.text().strip() or "epg_model"
+        arch = self.train_arch_combo.currentData()
+
+        self.refresh_dataset_summary()
+        paired = discover_paired_recordings(data_folder)
+        if not paired:
+            QMessageBox.warning(
+                self,
+                "No Paired Training Data",
+                f"No valid paired recordings (.D01/.csv + matching .ANA) were found in:\n{data_folder}"
+            )
+            return
+
+        self.batch_steps_x.clear()
+        self.batch_loss_y.clear()
+        self.train_epochs_x.clear()
+        self.train_loss_y.clear()
+        self.val_loss_y.clear()
+        self.val_f1_y.clear()
+        self.batch_loss_curve.setData([], [])
+        self.train_loss_curve.setData([], [])
+        self.val_loss_curve.setData([], [])
+        self.val_f1_curve.setData([], [])
+
+        self.start_train_btn.setEnabled(False)
+        self.stop_train_btn.setEnabled(True)
+        self.train_progress.setValue(0)
+        self.train_status_lbl.setText("Stitching multi-hour recordings & building windows...")
+
+        self.train_worker = TrainingWorkerThread(
+            data_dir=data_folder,
+            models_root_dir=models_folder,
+            run_name=run_name,
+            arch=arch,
+            fs=self.fs,
+            window_samples=self.win_spin.value(),
+            val_split=self.val_split_spin.value(),
+            epochs=self.epochs_spin.value(),
+            batch_size=self.batch_spin.value(),
+            lr=self.lr_spin.value()
+        )
+        self.train_worker.dataset_loaded_info.connect(lambda msg: self.ai_log.append(msg))
+        self.train_worker.progress_updated.connect(self._on_train_batch_progress)
+        self.train_worker.live_batch_loss.connect(self._on_live_batch_loss)
+        self.train_worker.epoch_completed.connect(self._on_train_epoch_completed)
+        self.train_worker.training_finished.connect(self._on_training_finished)
+        self.train_worker.training_failed.connect(self._on_training_failed)
+        self.train_worker.start()
+
+    def stop_training_session(self):
+        if self.train_worker and self.train_worker.isRunning():
+            self.train_status_lbl.setText("Stopping after current batch & saving checkpoint...")
+            self.train_worker.request_stop()
+
+    def _on_train_batch_progress(self, step: int, total: int, msg: str):
+        pct = int(round((step / max(1, total)) * 100))
+        self.train_progress.setValue(pct)
+        self.train_status_lbl.setText(msg)
+
+    def _on_live_batch_loss(self, frac_epoch: float, ema_loss: float):
+        self.batch_steps_x.append(frac_epoch)
+        self.batch_loss_y.append(ema_loss)
+        self.batch_loss_curve.setData(self.batch_steps_x, self.batch_loss_y)
+
+    def _on_train_epoch_completed(self, epoch: int, tr_loss: float, val_loss: float, val_f1: float):
+        self.train_epochs_x.append(epoch)
+        self.train_loss_y.append(tr_loss)
+        self.val_loss_y.append(val_loss)
+        self.val_f1_y.append(val_f1)
+
+        self.train_loss_curve.setData(self.train_epochs_x, self.train_loss_y)
+        self.val_loss_curve.setData(self.train_epochs_x, self.val_loss_y)
+        self.val_f1_curve.setData(self.train_epochs_x, self.val_f1_y)
+
+        self.train_status_lbl.setText(
+            f"Epoch {epoch}: Train Loss={tr_loss:.4f} | Val Loss={val_loss:.4f} | Val Macro F1={val_f1:.3f}"
+        )
+
+    def _on_training_finished(self, run_dir: str, best_val_loss: float):
+        self.start_train_btn.setEnabled(True)
+        self.stop_train_btn.setEnabled(False)
+        self.train_progress.setValue(100)
+        self.train_status_lbl.setText(f"Done! Saved to: {os.path.basename(run_dir)} (Best Val Loss: {best_val_loss:.4f})")
+        self.ai_log.append(f"[Training Complete] Model saved to:\n{run_dir}\nBest Val Loss: {best_val_loss:.4f}\n")
+        self.refresh_trained_models_list()
+
+    def _on_training_failed(self, err_msg: str):
+        self.start_train_btn.setEnabled(True)
+        self.stop_train_btn.setEnabled(False)
+        self.train_status_lbl.setText("Training failed.")
+        QMessageBox.critical(self, "Training Error", f"Training failed:\n{err_msg}")
+
+    # --- Trained Model Discovery & Inference ---
+
+    def refresh_trained_models_list(self):
+        self.trained_model_combo.clear()
+        models_root = self.models_dir_edit.text().strip()
+        if not os.path.isdir(models_root):
+            return
+
+        subdirs = sorted(
+            [os.path.join(models_root, d) for d in os.listdir(models_root) if os.path.isdir(os.path.join(models_root, d))],
+            reverse=True
+        )
+        for run_dir in subdirs:
+            best_pt = os.path.join(run_dir, "best_model.pt")
+            if os.path.isfile(best_pt):
+                self.trained_model_combo.addItem(os.path.basename(run_dir), best_pt)
+
+        if self.trained_model_combo.count() == 0:
+            self.model_info_lbl.setText(
+                "No trained models found in models/ yet. Train a model in Tab 2 (or run untrained fallback)."
+            )
+
+    def _on_selected_model_changed(self, idx: int):
+        ckpt_path = self.trained_model_combo.currentData()
+        if not ckpt_path or not os.path.isfile(ckpt_path):
+            return
+        run_dir = os.path.dirname(ckpt_path)
+        cfg_path = os.path.join(run_dir, "training_config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                self.model_info_lbl.setText(
+                    f"Arch: {cfg.get('architecture')} | Window: {cfg.get('window_samples')} | "
+                    f"Recordings: {cfg.get('num_paired_recordings')} | Train Windows: {cfg.get('train_windows')}"
+                )
+            except Exception:
+                pass
+
+    def trigger_ai_inference_on_current(self):
+        if len(self.volt_data) == 0:
+            QMessageBox.warning(self, "No Signal", "Please open an EPG signal file first.")
+            return
+        ckpt_path = self.trained_model_combo.currentData()
+        fallback_arch = self.train_arch_combo.currentData()
+        self.ai_log.append("[Inference] Running model segmentation on current signal...")
+
+        self.inf_worker = InferenceWorkerThread(
+            voltage=self.volt_data,
+            fs=self.fs,
+            time_offset_sec=self.time_offset_sec,
+            ckpt_path=ckpt_path,
+            fallback_arch=fallback_arch,
+            min_duration_sec=self.min_bout_spin.value()
+        )
+        self.inf_worker.finished_inference.connect(self._on_ai_inference_complete)
+        self.inf_worker.failed_inference.connect(lambda e: QMessageBox.critical(self, "Inference Error", e))
+        self.inf_worker.start()
+
+    def _on_ai_inference_complete(self, predicted_points: list, model_label: str):
+        self.annotations = predicted_points
+        self.refresh_annotation_overlays()
+        self.ai_log.append(
+            f"[Inference Complete] {model_label} predicted {len(predicted_points)} .ANA transitions."
+        )
+
+    def run_batch_folder_inference(self):
+        ckpt_path = self.trained_model_combo.currentData()
+        if not ckpt_path or not os.path.isfile(ckpt_path):
+            QMessageBox.warning(self, "No Trained Model", "Please train and select a model in 'models/' first.")
+            return
+
+        target_dir = QFileDialog.getExistingDirectory(self, "Select Folder of EPG Recordings for Batch Prediction", self.data_dir)
+        if not target_dir:
+            return
+
+        try:
+            model, payload = load_trained_checkpoint(ckpt_path)
+            cfg = payload.get("config", {})
+            arch = payload.get("arch", cfg.get("architecture", "context_unet"))
+            win_samples = int(cfg.get("window_samples", 4096))
+
+            files = sorted([
+                f for f in os.listdir(target_dir)
+                if os.path.splitext(f)[1].lower() in [".d01", ".csv", ".txt", ".dat"]
+            ])
+            count = 0
+            for fname in files:
+                fpath = os.path.join(target_dir, fname)
+                seq_paths, _, _ = EPGFileHandler.get_hourly_sequence(fpath)
+                if len(seq_paths) > 1:
+                    t_arr, v_arr = EPGFileHandler.load_stitched_sequence(seq_paths, fs=self.fs)
+                else:
+                    t_arr, v_arr = EPGFileHandler.load_signal(fpath, fs=self.fs)
+                dense = run_sliding_inference(model, v_arr, arch=arch, fs=self.fs, window_samples=win_samples)
+                pts = EPGFileHandler.dense_labels_to_points(
+                    dense, v_arr, fs=self.fs, min_duration_sec=self.min_bout_spin.value()
+                )
+                out_ana = os.path.splitext(fpath)[0] + "_pred.ANA"
+                EPGFileHandler.save_ana(out_ana, pts, float(t_arr[-1]))
+                self.ai_log.append(f"[Batch Saved] {os.path.basename(out_ana)} ({len(pts)} transitions)")
+                count += 1
+
+            QMessageBox.information(self, "Batch Inference Complete", f"Generated {count} '_pred.ANA' files in:\n{target_dir}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Batch Inference Error", str(exc))
+
+    # --- Signal Navigation & Annotation Methods ---
 
     def set_annotation_cursor_mode(self, mode: str):
         self.annotation_cursor_mode = mode
@@ -538,13 +939,8 @@ class EPGAnnotationSuite(QMainWindow):
 
     def configure_sampling_rate(self, menu_action: QAction):
         new_fs, ok = QInputDialog.getInt(
-            self,
-            "Sampling Rate Settings",
-            "Enter EPG Recording Sampling Rate (Hz):",
-            value=self.fs,
-            min=1,
-            max=20000,
-            step=10
+            self, "Sampling Rate Settings", "Enter EPG Recording Sampling Rate (Hz):",
+            value=self.fs, min=1, max=20000, step=10
         )
         if ok and new_fs != self.fs:
             self.fs = new_fs
@@ -552,13 +948,12 @@ class EPGAnnotationSuite(QMainWindow):
             if self.current_file_path:
                 self.load_specific_file(self.current_file_path)
 
-    def toggle_cumulative_hour_time(self, checked: bool):
-        self.cumulative_hour_time = checked
+    def toggle_stitch_all_hours(self, checked: bool):
+        self.stitch_all_hours = checked
         if self.current_file_path:
             self.load_specific_file(self.current_file_path)
 
     def _get_flag_y_pos(self) -> float:
-        """Returns the Y coordinate near the top of the plot where annotation flags sit."""
         ymin = self.ymin_spin.value()
         ymax = self.ymax_spin.value()
         if ymax <= ymin:
@@ -566,7 +961,6 @@ class EPGAnnotationSuite(QMainWindow):
         return ymax - 0.06 * (ymax - ymin)
 
     def _apply_y_bounds(self):
-        """Bounds the signal Y-axis to [ymin, ymax] (default -5 to 5 mV) and repositions flags."""
         ymin = self.ymin_spin.value()
         ymax = self.ymax_spin.value()
         if ymax <= ymin:
@@ -593,21 +987,17 @@ class EPGAnnotationSuite(QMainWindow):
         max_t = float(self.time_data[-1])
         total_span = max(1.0, max_t - min_t)
 
-        self.overview_curve.setData(self.time_data, self.volt_data)
+        # Decimate overview curve slightly if > 500k samples so overview bar stays instant on 8h traces
+        step = max(1, len(self.time_data) // 180000)
+        self.overview_curve.setData(self.time_data[::step], self.volt_data[::step])
         self.main_curve.setData(self.time_data, self.volt_data)
 
-        self.main_plot.setLimits(
-            xMin=min_t,
-            xMax=max_t,
-            minXRange=1.0,
-            maxXRange=total_span
-        )
-
+        self.main_plot.setLimits(xMin=min_t, xMax=max_t, minXRange=1.0, maxXRange=total_span)
         self.overview_widget.setLimits(xMin=min_t, xMax=max_t, minXRange=total_span, maxXRange=total_span)
         self.overview_widget.setXRange(min_t, max_t, padding=0)
         self.view_region.setBounds([min_t, max_t])
 
-        initial_end = min(min_t + 120.0, max_t)
+        initial_end = min(min_t + 300.0, max_t)
         self.view_region.blockSignals(True)
         self.view_region.setRegion([min_t, initial_end])
         self.view_region.blockSignals(False)
@@ -625,7 +1015,6 @@ class EPGAnnotationSuite(QMainWindow):
         self.take_spectrogram_snapshot()
 
     def _on_overview_clicked(self, event):
-        """Jumps the view window to the clicked point on the overview bar while preserving width."""
         if event.button() != Qt.MouseButton.LeftButton or len(self.time_data) == 0:
             return
         pos = event.scenePos()
@@ -657,10 +1046,6 @@ class EPGAnnotationSuite(QMainWindow):
             self._update_cursor_status_label()
 
     def _on_main_plot_clicked(self, event):
-        """
-        Places the static cyan cursor where the user left-clicks, ignoring clicks
-        that land on a draggable annotation flag or marker line.
-        """
         if event.button() != Qt.MouseButton.LeftButton or len(self.time_data) == 0:
             return
         if event.isAccepted():
@@ -704,11 +1089,20 @@ class EPGAnnotationSuite(QMainWindow):
         self.view_region.blockSignals(True)
         self.view_region.setRegion([rmin, rmax])
         self.view_region.blockSignals(False)
+
+        # Update hour indicator based on current view center when stitched
+        if self.stitch_all_hours and len(self.hourly_files) > 1:
+            center_hr = int(np.clip(((rmin + rmax) * 0.5) // 3600.0, 0, len(self.hourly_files) - 1))
+            self.current_hour_idx = center_hr
+            self.prev_hour_btn.setEnabled(self.current_hour_idx > 0)
+            self.next_hour_btn.setEnabled(self.current_hour_idx + 1 < len(self.hourly_files))
+            ext_str = os.path.splitext(self.hourly_files[self.current_hour_idx])[1]
+            self.hour_status_label.setText(f"Hour {self.current_hour_idx + 1}/{len(self.hourly_files)} ({ext_str})")
+
         for flag in self.flag_items:
             flag._sync_pixel_scale()
 
     def add_annotation_at_active_cursor(self, code: int):
-        """Adds an annotation at the Static Click Cursor (default) or Hover Cursor based on Options."""
         if len(self.time_data) == 0:
             return
         target_t = (
@@ -733,7 +1127,6 @@ class EPGAnnotationSuite(QMainWindow):
         new_time_sec: float,
         is_finish: bool = False
     ):
-        """Real-time handler when an annotation flag square or line is dragged."""
         if len(self.time_data) == 0:
             return
 
@@ -807,13 +1200,14 @@ class EPGAnnotationSuite(QMainWindow):
         self.ana_table.setRowCount(len(self.annotations))
 
         min_t = float(self.time_data[0]) if len(self.time_data) else 0.0
-        max_t = float(self.time_data[-1]) if len(self.time_data) else 0.0
+        max_t = float(self.time_data[-1]) if len(self.time_data) else 28800.0
         flag_y = self._get_flag_y_pos()
 
         for i, pt in enumerate(self.annotations):
             next_t = self.annotations[i + 1].time_sec if (i + 1) < len(self.annotations) else max_t
             dur = max(0.0, next_t - pt.time_sec)
-            spec = WAVEFORM_SPECS.get(pt.code, {"name": str(pt.code), "color": "#FFFFFF"})
+            lookup_code = 8 if pt.code == 3 else (12 if pt.code in END_CODES else pt.code)
+            spec = WAVEFORM_SPECS.get(lookup_code, {"name": str(pt.code), "color": "#FFFFFF"})
 
             self.ana_table.setItem(i, 0, QTableWidgetItem(str(pt.code)))
             name_item = QTableWidgetItem(spec["name"])
@@ -823,10 +1217,12 @@ class EPGAnnotationSuite(QMainWindow):
             self.ana_table.setItem(i, 2, QTableWidgetItem(f"{pt.time_sec:.2f}"))
             self.ana_table.setItem(i, 3, QTableWidgetItem(f"{dur:.2f}"))
 
-            if pt.code != 99:
+            # Only draw plot overlays for markers within the loaded signal span
+            if pt.code not in END_CODES and len(self.time_data) > 0 and min_t <= pt.time_sec <= max_t:
                 c = QColor(spec["color"])
                 c.setAlpha(40)
-                reg = pg.LinearRegionItem([pt.time_sec, max(pt.time_sec, next_t)], brush=pg.mkBrush(c), movable=False)
+                reg_end = min(max_t, max(pt.time_sec, next_t))
+                reg = pg.LinearRegionItem([pt.time_sec, reg_end], brush=pg.mkBrush(c), movable=False)
                 reg.setZValue(-10)
                 self.main_plot.addItem(reg)
                 self._pt_to_region_idx[id(pt)] = len(self.region_items)
@@ -863,10 +1259,6 @@ class EPGAnnotationSuite(QMainWindow):
                 self.flag_items.append(flag)
 
     def take_spectrogram_snapshot(self):
-        """
-        Computes a clean, overflow-safe float64 STFT spectrogram snapshot of the selected window
-        that scales smoothly whether viewing 5 seconds or the full 3600-second hour.
-        """
         if len(self.volt_data) == 0:
             return
 
@@ -902,12 +1294,7 @@ class EPGAnnotationSuite(QMainWindow):
         nfft = max(512, nperseg)
 
         f, t_spec, Sxx = sp_signal.spectrogram(
-            segment,
-            fs=self.fs,
-            nperseg=nperseg,
-            noverlap=noverlap,
-            nfft=nfft,
-            scaling="density"
+            segment, fs=self.fs, nperseg=nperseg, noverlap=noverlap, nfft=nfft, scaling="density"
         )
         freq_mask = f <= 25.0
         f_sub = f[freq_mask]
@@ -927,47 +1314,57 @@ class EPGAnnotationSuite(QMainWindow):
         )
 
     def load_specific_file(self, path: str):
-        """Loads a specific EPG file and updates hourly sequence navigation buttons."""
         try:
             self.current_file_path = path
             self.hourly_files, self.current_hour_idx, self.current_hour_num = (
                 EPGFileHandler.get_hourly_sequence(path)
             )
-            self.time_offset_sec = (
-                (self.current_hour_num - 1) * 3600.0 if self.cumulative_hour_time else 0.0
-            )
 
-            self.time_data, self.volt_data = EPGFileHandler.load_signal(
-                path, fs=self.fs, time_offset_sec=self.time_offset_sec
-            )
+            if self.stitch_all_hours and len(self.hourly_files) > 1:
+                self.time_offset_sec = 0.0
+                self.time_data, self.volt_data = EPGFileHandler.load_stitched_sequence(
+                    self.hourly_files, fs=self.fs
+                )
+            else:
+                self.time_offset_sec = (self.current_hour_num - 1) * 3600.0
+                self.time_data, self.volt_data = EPGFileHandler.load_signal(
+                    path, fs=self.fs, time_offset_sec=self.time_offset_sec
+                )
 
             total_hrs = len(self.hourly_files)
             self.prev_hour_btn.setEnabled(self.current_hour_idx > 0)
             self.next_hour_btn.setEnabled(self.current_hour_idx + 1 < total_hrs)
-            ext_str = os.path.splitext(path)[1]
+            ext_str = os.path.splitext(self.hourly_files[self.current_hour_idx])[1]
             self.hour_status_label.setText(
                 f"Hour {self.current_hour_idx + 1}/{total_hrs} ({ext_str})"
             )
 
-            self.file_label.setText(
-                f"{os.path.basename(path)} ({len(self.volt_data)} samples, "
-                f"{self.time_data[0]:.0f}s–{self.time_data[-1]:.1f}s @ {self.fs}Hz)"
-            )
-
             base_no_ext = os.path.splitext(path)[0]
-            ana_candidates = [base_no_ext + ".ANA", base_no_ext + ".ana"]
+            dir_name = os.path.dirname(path) or "."
+            base_only = os.path.basename(base_no_ext)
+
+            # Match .ANA file case-insensitively in the same directory
             loaded_ana = False
-            for cand in ana_candidates:
-                if os.path.exists(cand):
-                    self.annotations = EPGFileHandler.load_ana(cand)
-                    loaded_ana = True
-                    break
+            if os.path.isdir(dir_name):
+                for fname in os.listdir(dir_name):
+                    f_base, f_ext = os.path.splitext(fname)
+                    if f_base.lower() == base_only.lower() and f_ext.lower() == ".ana":
+                        pts = EPGFileHandler.load_ana(os.path.join(dir_name, fname))
+                        if pts:
+                            self.annotations = pts
+                            loaded_ana = True
+                            break
 
             if not loaded_ana:
                 self.annotations = [
                     AnnotationPoint(1, float(self.time_data[0]), float(self.volt_data[0])),
-                    AnnotationPoint(99, float(self.time_data[-1]), 0.0)
+                    AnnotationPoint(12, float(self.time_data[-1]), 0.0)
                 ]
+
+            self.file_label.setText(
+                f"{os.path.basename(base_no_ext)} ({len(self.volt_data):,} samples, "
+                f"{self.time_data[0]:.0f}s–{self.time_data[-1]:.0f}s | {len(self.annotations)} .ANA markers)"
+            )
 
             self._refresh_plots_and_table()
         except Exception as exc:
@@ -975,11 +1372,21 @@ class EPGAnnotationSuite(QMainWindow):
 
     def load_prev_hour(self):
         if self.current_hour_idx > 0:
-            self.load_specific_file(self.hourly_files[self.current_hour_idx - 1])
+            self.current_hour_idx -= 1
+            if self.stitch_all_hours and len(self.hourly_files) > 1:
+                t_start = self.current_hour_idx * 3600.0
+                self.main_plot.setXRange(t_start, min(float(self.time_data[-1]), t_start + 3600.0), padding=0)
+            else:
+                self.load_specific_file(self.hourly_files[self.current_hour_idx])
 
     def load_next_hour(self):
         if self.current_hour_idx + 1 < len(self.hourly_files):
-            self.load_specific_file(self.hourly_files[self.current_hour_idx + 1])
+            self.current_hour_idx += 1
+            if self.stitch_all_hours and len(self.hourly_files) > 1:
+                t_start = self.current_hour_idx * 3600.0
+                self.main_plot.setXRange(t_start, min(float(self.time_data[-1]), t_start + 3600.0), padding=0)
+            else:
+                self.load_specific_file(self.hourly_files[self.current_hour_idx])
 
     def open_signal_dialog(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -996,8 +1403,15 @@ class EPGAnnotationSuite(QMainWindow):
             self, "Load Stylet+ .ANA File", self.data_dir, "ANA Files (*.ANA *.ana *.txt);;All Files (*)"
         )
         if path:
-            self.annotations = EPGFileHandler.load_ana(path)
+            pts = EPGFileHandler.load_ana(path)
+            if not pts:
+                QMessageBox.warning(self, "Empty .ANA File", f"Could not parse any valid rows from:\n{path}")
+                return
+            self.annotations = pts
             self.refresh_annotation_overlays()
+            self.file_label.setText(
+                f"Loaded .ANA: {os.path.basename(path)} ({len(pts)} transitions up to {pts[-1].time_sec:.1f}s)"
+            )
 
     def save_ana_dialog(self):
         default_name = (
@@ -1008,55 +1422,10 @@ class EPGAnnotationSuite(QMainWindow):
             self, "Save Stylet+ .ANA File", default_name, "ANA Files (*.ANA *.ana)"
         )
         if path:
-            end_t = float(self.time_data[-1]) if len(self.time_data) else 0.0
+            end_t = float(self.time_data[-1]) if len(self.time_data) else 28800.0
             EPGFileHandler.save_ana(path, self.annotations, end_t)
+            self.refresh_dataset_summary()
             QMessageBox.information(self, "Saved", f"Saved {len(self.annotations)} markers to:\n{path}")
-
-    def generate_ai_project_config(self):
-        arch = self.arch_combo.currentData()
-        config = {
-            "project_name": "EPG_AI_Segmentation_Workflow",
-            "data_directory": self.data_dir,
-            "compatible_packages": ["DiscoEPG", "EPG-Studio-PyTorch"],
-            "data_settings": {
-                "sampling_rate_hz": self.fs,
-                "window_length": self.win_spin.value(),
-                "waveform_classes": ["NP", "C", "pd", "E1", "E2", "F", "G"],
-                "ana_code_mapping": {str(k): v["name"] for k, v in WAVEFORM_SPECS.items()}
-            },
-            "model_settings": {
-                "architecture": arch,
-                "learning_rate": self.lr_spin.value(),
-                "batch_size": 64 if arch == "disco_cnn" else 8,
-                "use_context_transition_constraint": arch == "context_unet"
-            }
-        }
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "Save AI Workflow Config", os.path.join(self.data_dir, "epg_workflow_config.json"), "JSON (*.json)"
-        )
-        if out_path:
-            with open(out_path, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2)
-            self.ai_log.append(f"[Workflow Saved] Wrote config to {out_path}")
-
-    def trigger_ai_inference(self):
-        if len(self.volt_data) == 0:
-            QMessageBox.warning(self, "No Signal", "Please open an EPG signal file first.")
-            return
-        arch = self.arch_combo.currentData()
-        self.ai_log.append(f"[AI Engine] Running {arch} segmentation on {len(self.volt_data)} samples...")
-        self.worker = AIWorkerThread(
-            arch=arch, voltage=self.volt_data, fs=self.fs, time_offset_sec=self.time_offset_sec
-        )
-        self.worker.finished_inference.connect(self._on_ai_inference_complete)
-        self.worker.start()
-
-    def _on_ai_inference_complete(self, predicted_points: list, arch: str):
-        self.annotations = predicted_points
-        self.refresh_annotation_overlays()
-        self.ai_log.append(
-            f"[AI Complete] {arch} generated {len(predicted_points)} .ANA state transitions."
-        )
 
 
 def main():

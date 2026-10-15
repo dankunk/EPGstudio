@@ -11,3 +11,6 @@ wheels/
 
 # epgData files
 epgData/
+
+# Models
+models/
