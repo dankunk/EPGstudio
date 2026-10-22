@@ -22,7 +22,7 @@ NAME_TO_CODE = {v["name"].lower(): k for k, v in WAVEFORM_SPECS.items()}
 CODE_TO_IDX = {1: 0, 2: 1, 8: 2, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}
 IDX_TO_CODE = {0: 1, 1: 2, 2: 8, 3: 4, 4: 5, 5: 6, 6: 7}
 
-# Canonical allowed transitions (from_cls -> to_cls) so short-bout filtering never deletes a required bridge
+# Canonical allowed transitions (from_cls -> to_cls)
 _ALLOWED_TRANS = np.array([
     # To: NP, C, pd, E1, E2, F, G
     [1,  1,  0,  0,  0,  0,  0],  # 0: NP
@@ -33,6 +33,18 @@ _ALLOWED_TRANS = np.array([
     [1,  1,  0,  0,  0,  1,  0],  # 5: F
     [1,  1,  0,  0,  0,  0,  1],  # 6: G
 ], dtype=bool)
+
+# Class-specific minimum bout duration multipliers relative to `min_duration_sec`
+# Class 2 ('pd') is naturally brief (1.5s - 10s), whereas E2, G, F, E1, NP, C are sustained bouts
+_CLASS_MIN_DUR_SCALE = {
+    0: 4.0,  # NP: sustained non-probing
+    1: 2.5,  # C: pathway phase
+    2: 1.0,  # pd: brief intracellular puncture (kept sensitive!)
+    3: 4.0,  # E1: phloem salivation
+    4: 8.0,  # E2: sustained phloem ingestion
+    5: 6.0,  # F: sustained derailed stylet mechanics
+    6: 8.0,  # G: sustained xylem ingestion
+}
 
 
 @dataclass
@@ -146,10 +158,6 @@ class EPGFileHandler:
 
     @staticmethod
     def deduplicate_consecutive_points(points: List[AnnotationPoint]) -> List[AnnotationPoint]:
-        """
-        Ensures annotation points are sorted by time and that the same waveform code
-        NEVER appears back-to-back or consecutively.
-        """
         if not points:
             return []
         sorted_pts = sorted(points, key=lambda p: p.time_sec)
@@ -158,7 +166,6 @@ class EPGFileHandler:
             if pt.code in END_CODES:
                 cleaned.append(pt)
                 break
-            # Collapse back-to-back identical waveform codes (keep the initial onset)
             if cleaned and cleaned[-1].code == pt.code:
                 continue
             cleaned.append(pt)
@@ -213,7 +220,6 @@ class EPGFileHandler:
 
     @staticmethod
     def save_ana(filepath: str, points: List[AnnotationPoint], end_time_sec: float) -> None:
-        """Writes annotations in standard Stylet+ tab-delimited .ANA format with zero consecutive duplicates."""
         deduped = EPGFileHandler.deduplicate_consecutive_points(points)
         valid_pts = [p for p in deduped if p.code not in END_CODES]
         with open(filepath, "w", encoding="utf-8") as f:
@@ -238,7 +244,6 @@ class EPGFileHandler:
 
     @staticmethod
     def _merge_adjacent_identical_runs(runs: List[List[int]]) -> List[List[int]]:
-        """Merges any adjacent runs `[cls_idx, start_idx, end_idx]` that have the same `cls_idx`."""
         if not runs:
             return []
         merged: List[List[int]] = [runs[0][:]]
@@ -250,54 +255,77 @@ class EPGFileHandler:
         return merged
 
     @staticmethod
-    def dense_labels_to_points(
+    def consolidate_dense_predictions(
         dense: np.ndarray,
-        voltage: np.ndarray,
         fs: int = 100,
-        min_duration_sec: float = 0.5,
-        time_offset_sec: float = 0.0
-    ) -> List[AnnotationPoint]:
+        min_duration_sec: float = 2.0
+    ) -> np.ndarray:
         """
-        Converts dense sample predictions into clean Stylet+ .ANA transition points.
-        Uses Run-Length Encoding (RLE) + grammar-safe short-bout absorption + adjacent
-        run merging so the same annotation NEVER appears consecutively.
+        Consolidates micro-fragmented predictions into biologically realistic bouts:
+          - Keeps true 'pd' punctures (>= min_duration_sec, e.g. 2s) embedded in 'C'.
+          - Absorbs brief flickers inside sustained states (E2, G, F, E1, NP, C) so
+            multi-minute phloem/xylem bouts are never shattered into hundreds of fragments.
         """
         n_samples = len(dense)
         if n_samples == 0:
-            return []
+            return dense
 
-        min_samples = max(1, int(round(min_duration_sec * fs)))
+        base_min_samples = max(1, int(round(min_duration_sec * fs)))
 
-        # Step 1: Build initial Run-Length Encoded segments: [cls_idx, start_idx, end_idx]
         change_indices = np.where(np.diff(dense, prepend=dense[0] - 1) != 0)[0]
         runs: List[List[int]] = []
         for i, start_idx in enumerate(change_indices):
             end_idx = int(change_indices[i + 1]) if (i + 1) < len(change_indices) else n_samples
-            cls_idx = int(dense[start_idx])
-            runs.append([cls_idx, int(start_idx), end_idx])
+            runs.append([int(dense[start_idx]), int(start_idx), end_idx])
 
         runs = EPGFileHandler._merge_adjacent_identical_runs(runs)
 
-        # Step 2: Iteratively absorb segments shorter than `min_samples` into neighbors,
-        # while preserving required biological bridges (e.g., E1 between C and E2)
+        # Pass 1: Sandwich Consolidation (X -> brief interruption Y -> X)
+        # If a sustained state X (like E2, G, F, C, NP) is briefly interrupted by Y
+        # (unless X is C and Y is a valid pd >= base_min_samples), merge Y into X.
+        changed = True
+        while changed and len(runs) >= 3:
+            changed = False
+            for i in range(1, len(runs) - 1):
+                cls_i, s_i, e_i = runs[i]
+                dur_i = e_i - s_i
+                prev_cls, prev_s, prev_e = runs[i - 1]
+                next_cls, next_s, next_e = runs[i + 1]
+
+                # Never erase a valid potential drop ('pd' = 2) inside Pathway ('C' = 1)
+                if prev_cls == 1 and next_cls == 1 and cls_i == 2 and dur_i >= base_min_samples:
+                    continue
+
+                # Class-specific threshold for sandwich absorption
+                thresh = int(base_min_samples * _CLASS_MIN_DUR_SCALE.get(cls_i, 3.0))
+                if prev_cls == next_cls and dur_i < thresh:
+                    runs[i - 1][2] = next_e
+                    del runs[i:i + 2]
+                    runs = EPGFileHandler._merge_adjacent_identical_runs(runs)
+                    changed = True
+                    break
+
+        # Pass 2: General Short-Segment Absorption
         changed = True
         while changed and len(runs) > 1:
             changed = False
             for i in range(len(runs)):
                 cls_i, s_i, e_i = runs[i]
                 dur_samples = e_i - s_i
-                if dur_samples >= min_samples:
+                req_samples = (
+                    base_min_samples if cls_i == 2
+                    else int(base_min_samples * min(3.0, _CLASS_MIN_DUR_SCALE.get(cls_i, 2.5)))
+                )
+                if dur_samples >= req_samples:
                     continue
 
                 if i == 0:
-                    # Absorb leading micro-segment into the second segment
                     runs[1][1] = s_i
                     runs.pop(0)
                     runs = EPGFileHandler._merge_adjacent_identical_runs(runs)
                     changed = True
                     break
                 elif i == len(runs) - 1:
-                    # Absorb trailing micro-segment into the preceding segment
                     runs[-2][2] = e_i
                     runs.pop(-1)
                     runs = EPGFileHandler._merge_adjacent_identical_runs(runs)
@@ -306,7 +334,6 @@ class EPGFileHandler:
                 else:
                     prev_cls = runs[i - 1][0]
                     next_cls = runs[i + 1][0]
-                    # Only absorb if prev_cls -> next_cls is a valid transition (or identical class)
                     if prev_cls == next_cls or _ALLOWED_TRANS[prev_cls, next_cls]:
                         runs[i - 1][2] = e_i
                         runs.pop(i)
@@ -314,14 +341,40 @@ class EPGFileHandler:
                         changed = True
                         break
 
-        # Step 3: Emit strictly non-consecutive AnnotationPoints
+        out = np.zeros(n_samples, dtype=np.int64)
+        for cls_idx, s_idx, e_idx in runs:
+            out[s_idx:e_idx] = cls_idx
+        return out
+
+    @staticmethod
+    def dense_labels_to_points(
+        dense: np.ndarray,
+        voltage: np.ndarray,
+        fs: int = 100,
+        min_duration_sec: float = 2.0,
+        time_offset_sec: float = 0.0
+    ) -> List[AnnotationPoint]:
+        """
+        Converts dense sample predictions into clean Stylet+ .ANA transition points
+        after consolidating micro-fragmented bouts.
+        """
+        n_samples = len(dense)
+        if n_samples == 0:
+            return []
+
+        consolidated = EPGFileHandler.consolidate_dense_predictions(
+            dense, fs=fs, min_duration_sec=min_duration_sec
+        )
+        change_indices = np.where(np.diff(consolidated, prepend=consolidated[0] - 1) != 0)[0]
+
         points: List[AnnotationPoint] = []
-        for cls_idx, start_idx, _ in runs:
+        for start_idx in change_indices:
+            cls_idx = int(consolidated[start_idx])
             code = IDX_TO_CODE.get(cls_idx, 1)
             if points and points[-1].code == code:
                 continue
-            t_sec = round((start_idx / float(fs)) + float(time_offset_sec), 2)
-            volt = float(voltage[min(len(voltage) - 1, max(0, start_idx))])
+            t_sec = round((int(start_idx) / float(fs)) + float(time_offset_sec), 2)
+            volt = float(voltage[min(len(voltage) - 1, max(0, int(start_idx)))])
             points.append(AnnotationPoint(code=code, time_sec=t_sec, voltage=volt))
 
         end_t = round((n_samples / float(fs)) + float(time_offset_sec), 1)
