@@ -6,16 +6,18 @@ from typing import Optional, List, Dict, Tuple, Any
 import numpy as np
 from scipy import signal as sp_signal
 from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QPushButton, QFileDialog, QTableWidget, QTableWidgetItem, QDockWidget,
     QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QGroupBox, QFormLayout,
     QMessageBox, QHeaderView, QTabWidget, QTextEdit, QSplitter, QInputDialog,
-    QLineEdit, QProgressBar, QCheckBox, QScrollArea, QScrollBar
+    QLineEdit, QProgressBar, QCheckBox, QScrollArea, QScrollBar, QGraphicsItem,
+    QGraphicsView, QGraphicsScene, QSizePolicy, QStylePainter, QStyleOptionButton,
+    QStyle
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF, QEvent, QObject
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF, QEvent, QObject, QSize, QTimer
 from PyQt6.QtGui import (
     QColor, QAction, QActionGroup, QKeySequence, QPainter, QPen, QBrush,
-    QFont, QTransform, QPainterPath
+    QFont, QFontMetrics, QFontMetricsF, QPainterPath, QGuiApplication, QPalette
 )
 import pyqtgraph as pg
 
@@ -27,11 +29,149 @@ from .trainer import (
 from .evaluation import EvaluationSuiteDialog
 
 
+class ScalablePushButton(QPushButton):
+    """
+    A QPushButton that maintains a stable natural sizeHint (preventing layout
+    compression loops) while dynamically scaling its rendered font size inside
+    paintEvent so button text scales cleanly across all screen resolutions and
+    never crops.
+    """
+    def __init__(
+        self,
+        text: str = "",
+        parent: Optional[QWidget] = None,
+        bg_color: Optional[str] = None,
+        fg_color: Optional[str] = None,
+        bold: bool = False,
+        min_pt: float = 5.0,
+        max_pt: float = 10.0,
+        tooltip: str = ""
+    ):
+        super().__init__(text, parent)
+        self._bold = bold
+        self._min_pt = min_pt
+        self._max_pt = max_pt
+        self._bg_color = QColor(bg_color) if bg_color else None
+        self._fg_color = QColor(fg_color) if fg_color else None
+
+        self._base_font = QFont("Segoe UI", 9)
+        self._base_font.setBold(bold)
+        self._render_font = QFont(self._base_font)
+        self._cached_state: Tuple[int, int, str] = (-1, -1, "")
+
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.setMinimumHeight(26)
+        if tooltip:
+            self.setToolTip(tooltip)
+
+    def sizeHint(self) -> QSize:
+        fm = QFontMetrics(self._base_font)
+        w = fm.horizontalAdvance(self.text()) + 20
+        h = max(27, fm.height() + 10)
+        return QSize(w, h)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(36, 24)
+
+    def _update_render_font(self, w: int, h: int, txt: str):
+        if not txt or w <= 8 or h <= 8:
+            return
+
+        avail_w = max(6.0, float(w - 10))
+        avail_h = max(6.0, float(h - 4))
+
+        f = QFont(self._base_font)
+        f.setBold(self._bold)
+
+        target_pt = self._min_pt
+        pt = min(self._max_pt, avail_h * 0.56)
+        while pt >= self._min_pt:
+            f.setPointSizeF(pt)
+            fm = QFontMetricsF(f)
+            if fm.horizontalAdvance(txt) <= avail_w and fm.height() <= avail_h:
+                target_pt = pt
+                break
+            pt -= 0.25
+
+        f.setPointSizeF(target_pt)
+        self._render_font = f
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        txt = self.text()
+        state_key = (w, h, txt)
+        if state_key != self._cached_state:
+            self._cached_state = state_key
+            self._update_render_font(w, h, txt)
+
+        painter = QStylePainter(self)
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+
+        # Draw native button bevel/frame without unscaled default text
+        opt.text = ""
+        if self._bg_color is not None:
+            pal = QPalette(opt.palette)
+            bg = self._bg_color if self.isEnabled() else self._bg_color.darker(150)
+            pal.setColor(QPalette.ColorRole.Button, bg)
+            opt.palette = pal
+
+        painter.drawControl(QStyle.ControlElement.CE_PushButtonBevel, opt)
+
+        # Draw scaled text centered inside the button rect
+        painter.setFont(self._render_font)
+        if self._fg_color is not None and self.isEnabled():
+            text_color = self._fg_color
+        else:
+            group = QPalette.ColorGroup.Normal if self.isEnabled() else QPalette.ColorGroup.Disabled
+            text_color = opt.palette.color(group, QPalette.ColorRole.ButtonText)
+
+        painter.setPen(QPen(text_color))
+        text_rect = self.rect().adjusted(4, 2, -4, -2)
+        if self.isDown() or self.isChecked():
+            text_rect.translate(1, 1)
+
+        fm = QFontMetrics(self._render_font)
+        draw_str = (
+            fm.elidedText(txt, Qt.TextElideMode.ElideRight, max(10, text_rect.width()))
+            if fm.horizontalAdvance(txt) > text_rect.width() + 2
+            else txt
+        )
+        painter.drawText(
+            text_rect,
+            Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine,
+            draw_str
+        )
+
+
+class ElidedLabel(QLabel):
+    """
+    A QLabel that elides long text cleanly without expanding its sizeHint and
+    crushing adjacent buttons in horizontal toolbars.
+    """
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(40, 20)
+
+    def sizeHint(self) -> QSize:
+        return QSize(120, 22)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        fm = QFontMetrics(self.font())
+        elided = fm.elidedText(self.text(), Qt.TextElideMode.ElideRight, max(10, self.width() - 4))
+        painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+
+
 class DraggableAnnotationFlag(pg.GraphicsObject):
     """
     A small square waveform flag ('NP', 'C', 'pd', etc.) rendered flush to the LEFT
-    of an annotation marker line. Supports both Manual (draggable) and Predicted
-    (comparison badge) tracks.
+    of an annotation marker line. Uses ItemIgnoresTransformations so Qt's C++ scene
+    graph maintains fixed pixel dimensions during window resizes and plot zooms.
     """
     def __init__(
         self,
@@ -56,6 +196,7 @@ class DraggableAnnotationFlag(pg.GraphicsObject):
         self._drag_start_time = pt.time_sec
         self._drag_start_view_x = pt.time_sec
 
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
         self.setAcceptHoverEvents(not is_predicted)
         if not is_predicted:
             self.setCursor(Qt.CursorShape.SizeHorCursor)
@@ -63,26 +204,17 @@ class DraggableAnnotationFlag(pg.GraphicsObject):
 
         self.font = QFont("Segoe UI", 8 if is_predicted else 9, QFont.Weight.Bold)
         w = 38.0 if is_predicted else 32.0
-        self.flag_rect = QRectF(-w, -12.0, w, 24.0)
-        self._sync_pixel_scale()
+        self.flag_rect = QRectF(-w, -11.0, w, 22.0)
 
     def _sync_pixel_scale(self):
-        vb = self.suite.main_plot.plotItem.vb
-        if vb is None:
-            return
-        dx_px, dy_px = vb.viewPixelSize()
-        if dx_px > 0 and dy_px > 0:
-            self.setTransform(QTransform.fromScale(float(dx_px), -float(dy_px)))
-
-    def viewTransformChanged(self):
-        self._sync_pixel_scale()
+        pass
 
     def boundingRect(self) -> QRectF:
-        return self.flag_rect.adjusted(-3.0, -3.0, 3.0, 3.0)
+        return self.flag_rect.adjusted(-2.0, -2.0, 2.0, 2.0)
 
     def shape(self) -> QPainterPath:
         path = QPainterPath()
-        path.addRect(self.flag_rect.adjusted(-2.0, -2.0, 2.0, 2.0))
+        path.addRect(self.flag_rect)
         return path
 
     def paint(self, painter: QPainter, option, widget=None):
@@ -218,8 +350,19 @@ class InferenceWorkerThread(QThread):
 class EPGAnnotationSuite(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("EPG-Studio: Multi-Scale Spectral Annotation, Training, Evaluation & Inference Suite")
-        self.resize(1680, 960)
+        self.setWindowTitle("EPG-Studio")
+
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            screen_geom = screen.availableGeometry()
+            avail_w, avail_h = screen_geom.width(), screen_geom.height()
+        else:
+            avail_w, avail_h = 1440, 900
+
+        target_width = max(860, int(avail_w * 0.88))
+        target_height = max(560, int(avail_h * 0.86))
+        self.resize(target_width, target_height)
+        self.setMinimumSize(760, 500)
 
         self.fs: int = 100
         self.stitch_all_hours: bool = True
@@ -265,102 +408,202 @@ class EPGAnnotationSuite(QMainWindow):
         self.val_f1_y: list[float] = []
         self.train_worker: Optional[TrainingWorkerThread] = None
 
-        pg.setConfigOptions(antialias=False, useOpenGL=False)
+        pg.setConfigOptions(
+            antialias=False,
+            useOpenGL=False,
+            segmentedLineMode="on"
+        )
+
         self._build_ui()
         self._build_menu_and_shortcuts()
         self.refresh_dataset_summary()
         self.refresh_trained_models_list()
         self._on_architecture_selection_changed()
 
+        QTimer.singleShot(0, self._set_initial_dock_proportions)
+
+    def _set_initial_dock_proportions(self):
+        if hasattr(self, "workflow_dock"):
+            dock_w = max(310, min(500, int(self.width() * 0.33)))
+            self.resizeDocks([self.workflow_dock], [dock_w], Qt.Orientation.Horizontal)
+
+    def restore_workflow_dock(self):
+        """Restores the Workflow dock panel to the right side of the main window if closed or floated."""
+        if hasattr(self, "workflow_dock"):
+            self.workflow_dock.setFloating(False)
+            self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.workflow_dock)
+            self.workflow_dock.show()
+            self.workflow_dock.raise_()
+            self._set_initial_dock_proportions()
+
+    def show_workflow_tab(self, tab_idx: int):
+        """Ensures the Workflow dock is visible and switches to the requested tab."""
+        if hasattr(self, "workflow_dock"):
+            if not self.workflow_dock.isVisible():
+                self.restore_workflow_dock()
+            self.dock_tabs.setCurrentIndex(tab_idx)
+
+    def reset_ui_layout(self):
+        """Resets dock placement, vertical plot splitter proportions, and default Y-axis view bounds."""
+        self.restore_workflow_dock()
+        total_h = max(300, self.central_splitter.height())
+        self.central_splitter.setSizes([
+            int(total_h * 0.16),
+            int(total_h * 0.56),
+            int(total_h * 0.28)
+        ])
+        self.y_center_mv = 0.0
+        self.y_half_span_mv = 5.0
+        self._apply_y_bounds(sync_scrollbar=True, sync_spinbox=True)
+
+    @staticmethod
+    def _configure_fast_plot(pw: pg.PlotWidget):
+        """Optimizes QGraphicsView & QGraphicsScene flags for snappy resizing and panning."""
+        pw.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate)
+        pw.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontAdjustForAntialiasing, True)
+        pw.setOptimizationFlag(QGraphicsView.OptimizationFlag.DontSavePainterState, True)
+        pw.scene().setItemIndexMethod(QGraphicsScene.ItemIndexMethod.NoIndex)
+
     def _build_ui(self):
         main_container = QWidget()
         main_vlayout = QVBoxLayout(main_container)
         main_vlayout.setContentsMargins(6, 6, 6, 6)
+        main_vlayout.setSpacing(4)
         self.setCentralWidget(main_container)
 
-        toolbar_layout = QHBoxLayout()
+        # Toolbar Row 1: Recording File & Hourly Navigation
+        toolbar_row1 = QHBoxLayout()
+        toolbar_row1.setContentsMargins(0, 0, 0, 0)
+        toolbar_row1.setSpacing(5)
 
-        open_btn = QPushButton("Open EPG File (epgData/)")
-        open_btn.setStyleSheet("font-weight: bold; padding: 5px 10px;")
+        open_btn = ScalablePushButton(
+            "Open Recording",
+            bold=True,
+            tooltip="Open raw EPG recording file from epgData/ (Shortcut: Ctrl+O)"
+        )
         open_btn.clicked.connect(self.open_signal_dialog)
-        toolbar_layout.addWidget(open_btn)
+        toolbar_row1.addWidget(open_btn)
 
-        self.prev_hour_btn = QPushButton("◀ Prev Hour")
+        self.prev_hour_btn = ScalablePushButton(
+            "◀ Prev Hour",
+            tooltip="Navigate to previous hourly recording block (Shortcut: Ctrl+Left)"
+        )
         self.prev_hour_btn.setEnabled(False)
         self.prev_hour_btn.clicked.connect(self.load_prev_hour)
-        toolbar_layout.addWidget(self.prev_hour_btn)
+        toolbar_row1.addWidget(self.prev_hour_btn)
 
         self.hour_status_label = QLabel("Hour: --")
-        self.hour_status_label.setStyleSheet("font-weight: bold; color: #81D4FA; padding: 0 6px;")
-        toolbar_layout.addWidget(self.hour_status_label)
+        self.hour_status_label.setStyleSheet("font-weight: bold; color: #81D4FA; padding: 0 4px;")
+        self.hour_status_label.setToolTip("Current hourly file block in the recording sequence")
+        toolbar_row1.addWidget(self.hour_status_label)
 
-        self.next_hour_btn = QPushButton("Next Hour ▶")
+        self.next_hour_btn = ScalablePushButton(
+            "Next Hour ▶",
+            tooltip="Navigate to next hourly recording block (Shortcut: Ctrl+Right)"
+        )
         self.next_hour_btn.setEnabled(False)
         self.next_hour_btn.clicked.connect(self.load_next_hour)
-        toolbar_layout.addWidget(self.next_hour_btn)
+        toolbar_row1.addWidget(self.next_hour_btn)
 
-        self.file_label = QLabel("No file loaded (Ctrl+O)")
+        self.file_label = ElidedLabel("No file loaded")
         self.file_label.setStyleSheet("color: #B0BEC5; margin-left: 6px;")
-        toolbar_layout.addWidget(self.file_label)
+        self.file_label.setToolTip("Currently loaded EPG recording file")
+        toolbar_row1.addWidget(self.file_label, stretch=1)
 
-        toolbar_layout.addStretch()
+        main_vlayout.addLayout(toolbar_row1)
 
-        # Direct Total Y-Axis Span Setting (-Y to +Y mV) + Zoom Boost Buttons
-        toolbar_layout.addWidget(QLabel("Y-Span (±mV):"))
+        # Toolbar Row 2: Y-Axis Zoom Controls & Spectrogram Controls
+        toolbar_row2 = QHBoxLayout()
+        toolbar_row2.setContentsMargins(0, 0, 0, 0)
+        toolbar_row2.setSpacing(5)
+
+        y_span_lbl = QLabel("Y-Span (±mV):")
+        y_span_lbl.setToolTip("Half-span vertical voltage range around Y-Center")
+        toolbar_row2.addWidget(y_span_lbl)
+
         self.y_span_spin = QDoubleSpinBox()
         self.y_span_spin.setRange(0.05, 100.0)
         self.y_span_spin.setDecimals(2)
         self.y_span_spin.setSingleStep(0.5)
         self.y_span_spin.setValue(self.y_half_span_mv)
-        self.y_span_spin.setToolTip("Set total vertical view span [-Y to +Y mV] around Y-Center")
+        self.y_span_spin.setToolTip("Set vertical view span [-Y to +Y mV] around Y-Center")
         self.y_span_spin.valueChanged.connect(self._on_y_span_spin_changed)
-        toolbar_layout.addWidget(self.y_span_spin)
+        toolbar_row2.addWidget(self.y_span_spin)
 
-        self.y_zoom_in_btn = QPushButton("🔍+ Y-Boost")
-        self.y_zoom_in_btn.setToolTip("Tighten vertical Y span by 30% to boost low-amplitude waveforms")
-        self.y_zoom_in_btn.setStyleSheet("background-color: #26A69A; color: black; font-weight: bold; padding: 4px 8px;")
+        self.y_zoom_in_btn = ScalablePushButton(
+            "🔍+ Y Zoom In",
+            bold=True,
+            tooltip="Tighten vertical Y-axis span by 30%"
+        )
         self.y_zoom_in_btn.clicked.connect(self.zoom_in_y_axis)
-        toolbar_layout.addWidget(self.y_zoom_in_btn)
+        toolbar_row2.addWidget(self.y_zoom_in_btn)
 
-        self.y_zoom_out_btn = QPushButton("🔍- Y-Out")
-        self.y_zoom_out_btn.setToolTip("Widen vertical Y span by 40%")
-        self.y_zoom_out_btn.setStyleSheet("font-weight: bold; padding: 4px 8px;")
+        self.y_zoom_out_btn = ScalablePushButton(
+            "🔍- Y Zoom Out",
+            bold=True,
+            tooltip="Widen vertical Y-axis span by 40%"
+        )
         self.y_zoom_out_btn.clicked.connect(self.zoom_out_y_axis)
-        toolbar_layout.addWidget(self.y_zoom_out_btn)
+        toolbar_row2.addWidget(self.y_zoom_out_btn)
 
-        self.y_reset_btn = QPushButton("Center Y (0 mV)")
-        self.y_reset_btn.setToolTip("Re-center vertical scroll to 0.0 mV while keeping your ±Y span")
+        self.y_reset_btn = ScalablePushButton(
+            "Center Y (0 mV)",
+            tooltip="Re-center vertical Y-axis scroll to 0.0 mV"
+        )
         self.y_reset_btn.clicked.connect(self.recenter_y_axis)
-        toolbar_layout.addWidget(self.y_reset_btn)
+        toolbar_row2.addWidget(self.y_reset_btn)
 
-        self.y_range_label = QLabel("View: [-5.00, +5.00] mV")
-        self.y_range_label.setStyleSheet("color: #80CBC4; font-weight: bold; margin: 0 6px;")
-        toolbar_layout.addWidget(self.y_range_label)
+        self.y_range_label = QLabel("[-5.00, +5.00] mV")
+        self.y_range_label.setStyleSheet("color: #80CBC4; font-weight: bold; margin: 0 4px;")
+        self.y_range_label.setToolTip("Active vertical voltage bounds")
+        toolbar_row2.addWidget(self.y_range_label)
 
-        toolbar_layout.addWidget(QLabel("Spectrogram:"))
+        toolbar_row2.addStretch(1)
+
         self.spec_mode_combo = QComboBox()
+        self.spec_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.spec_mode_combo.setMinimumContentsLength(12)
+        self.spec_mode_combo.setToolTip("Select time window source for spectrogram calculation")
         self.spec_mode_combo.addItem("Current View Window", "view")
-        self.spec_mode_combo.addItem("Around Static Click Cursor (±15s)", "static")
-        self.spec_mode_combo.addItem("Around Hover Cursor (±15s)", "hover")
-        toolbar_layout.addWidget(self.spec_mode_combo)
+        self.spec_mode_combo.addItem("Static Cursor (±15s)", "static")
+        self.spec_mode_combo.addItem("Hover Cursor (±15s)", "hover")
+        toolbar_row2.addWidget(self.spec_mode_combo)
 
-        self.snap_spec_btn = QPushButton("Spectrogram [S]")
-        self.snap_spec_btn.setStyleSheet(
-            "background-color: #FFB300; color: black; font-weight: bold; padding: 5px 10px;"
+        self.snap_spec_btn = ScalablePushButton(
+            "Spectrogram",
+            bg_color="#FFB300",
+            fg_color="black",
+            bold=True,
+            tooltip="Compute 0–25 Hz spectrogram for the selected window (Shortcut: S)"
         )
         self.snap_spec_btn.clicked.connect(self.take_spectrogram_snapshot)
-        toolbar_layout.addWidget(self.snap_spec_btn)
+        toolbar_row2.addWidget(self.snap_spec_btn)
 
-        main_vlayout.addLayout(toolbar_layout)
+        main_vlayout.addLayout(toolbar_row2)
 
-        central_splitter = QSplitter(Qt.Orientation.Vertical)
-        main_vlayout.addWidget(central_splitter)
+        # Freely Resizable Vertical Plot Splitter
+        self.central_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.central_splitter.setChildrenCollapsible(False)
+        self.central_splitter.setHandleWidth(6)
+        self.central_splitter.setStyleSheet("""
+            QSplitter::handle:vertical {
+                background-color: #263238;
+                border-top: 1px solid #37474F;
+                border-bottom: 1px solid #37474F;
+            }
+            QSplitter::handle:vertical:hover {
+                background-color: #00ACC1;
+            }
+        """)
+        main_vlayout.addWidget(self.central_splitter, stretch=1)
 
         # 1. Top Overview Navigation Plot
-        self.overview_widget = pg.PlotWidget(
-            title="Full Recording Overview (Drag Blue Box OR Click Anywhere on Bar to Jump Keeping Current Width)"
+        self.overview_widget = pg.PlotWidget(title="Recording Overview")
+        self._configure_fast_plot(self.overview_widget)
+        self.overview_widget.setMinimumHeight(45)
+        self.overview_widget.setToolTip(
+            "Full recording overview. Drag the blue region box or click anywhere on the trace to jump."
         )
-        self.overview_widget.setMaximumHeight(120)
         self.overview_widget.getAxis("bottom").enableAutoSIPrefix(False)
         self.overview_widget.getAxis("left").enableAutoSIPrefix(False)
         self.overview_widget.setLabel("bottom", "Time (s)")
@@ -377,16 +620,20 @@ class EPGAnnotationSuite(QMainWindow):
         self.overview_widget.addItem(self.view_region)
         self.view_region.sigRegionChanged.connect(self._sync_main_plot_from_overview)
         self.overview_widget.scene().sigMouseClicked.connect(self._on_overview_clicked)
-        central_splitter.addWidget(self.overview_widget)
+        self.central_splitter.addWidget(self.overview_widget)
 
         # 2. Main Signal Trace Plot + Vertical Y-Axis ScrollBar Container
         main_plot_container = QWidget()
+        main_plot_container.setMinimumHeight(80)
         main_plot_hlayout = QHBoxLayout(main_plot_container)
         main_plot_hlayout.setContentsMargins(0, 0, 0, 0)
         main_plot_hlayout.setSpacing(3)
 
-        self.main_plot = pg.PlotWidget(
-            title="EPG Signal Trace — Scroll: X-Zoom | Shift+Scroll: Y-Pan Up/Down | Click: Static Cursor | [1,2,4,5,6,7,8]: Annotate"
+        self.main_plot = pg.PlotWidget(title="EPG Signal Trace")
+        self._configure_fast_plot(self.main_plot)
+        self.main_plot.setToolTip(
+            "Scroll Wheel: X-Zoom | Shift + Scroll Wheel: Y-Pan Up/Down | "
+            "Left-Click: Place Static Cursor | Keys [1,2,4,5,6,7,8]: Insert Waveform Marker"
         )
         self.main_plot.getAxis("bottom").enableAutoSIPrefix(False)
         self.main_plot.getAxis("left").enableAutoSIPrefix(False)
@@ -407,9 +654,9 @@ class EPGAnnotationSuite(QMainWindow):
 
         main_plot_hlayout.addWidget(self.main_plot, stretch=1)
         main_plot_hlayout.addWidget(self.y_scrollbar)
-        central_splitter.addWidget(main_plot_container)
+        self.central_splitter.addWidget(main_plot_container)
 
-        self.main_curve = self.main_plot.plot(pen=pg.mkPen("#FFFFFF", width=1.1))
+        self.main_curve = self.main_plot.plot(pen=pg.mkPen("#FFFFFF", width=1))
         self.main_curve.setDownsampling(auto=True, method="peak")
         self.main_curve.setClipToView(True)
 
@@ -424,7 +671,7 @@ class EPGAnnotationSuite(QMainWindow):
         self.static_vline = pg.InfiniteLine(
             angle=90,
             movable=False,
-            pen=pg.mkPen("#00E5FF", width=2.0, style=Qt.PenStyle.SolidLine),
+            pen=pg.mkPen("#00E5FF", width=2, style=Qt.PenStyle.SolidLine),
             label="0.00 s",
             labelOpts={
                 "position": 0.10,
@@ -442,14 +689,17 @@ class EPGAnnotationSuite(QMainWindow):
 
         self._apply_y_bounds()
 
-        self.main_plot.scene().sigMouseMoved.connect(self._on_mouse_moved)
+        self._mouse_move_proxy = pg.SignalProxy(
+            self.main_plot.scene().sigMouseMoved, rateLimit=60, slot=self._on_mouse_moved_throttled
+        )
         self.main_plot.scene().sigMouseClicked.connect(self._on_main_plot_clicked)
         self.main_plot.sigXRangeChanged.connect(self._sync_overview_from_main_plot)
 
         # 3. Bottom Spectrogram Snapshot Plot
-        self.spec_plot = pg.PlotWidget(
-            title="Spectrogram Snapshot (0-25 Hz) — Navigate to any window and press [S] or click 'Spectrogram [S]'"
-        )
+        self.spec_plot = pg.PlotWidget(title="Spectrogram (0–25 Hz)")
+        self._configure_fast_plot(self.spec_plot)
+        self.spec_plot.setMinimumHeight(55)
+        self.spec_plot.setToolTip("0–25 Hz power spectral density snapshot (Press S to update)")
         self.spec_plot.getAxis("bottom").enableAutoSIPrefix(False)
         self.spec_plot.getAxis("left").enableAutoSIPrefix(False)
         self.spec_plot.setLabel("left", "Frequency (Hz)")
@@ -460,16 +710,22 @@ class EPGAnnotationSuite(QMainWindow):
         self.spec_plot.addItem(self.spec_img)
         cmap = pg.colormap.get("viridis")
         self.spec_img.setLookupTable(cmap.getLookupTable())
-        central_splitter.addWidget(self.spec_plot)
-        central_splitter.setSizes([115, 520, 250])
+        self.central_splitter.addWidget(self.spec_plot)
 
-        # 4. Right Dock
-        dock = QDockWidget("EPG-Studio Workflow: 1. Annotate • 2. Train Model • 3. Inference & Eval", self)
-        dock.setMinimumWidth(525)
-        dock.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea | Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.central_splitter.setStretchFactor(0, 2)
+        self.central_splitter.setStretchFactor(1, 6)
+        self.central_splitter.setStretchFactor(2, 3)
+        self.central_splitter.setSizes([130, 500, 230])
+
+        # 4. Right Workflow Dock
+        self.workflow_dock = QDockWidget("Workflow Panel", self)
+        self.workflow_dock.setMinimumWidth(260)
+        self.workflow_dock.setAllowedAreas(
+            Qt.DockWidgetArea.RightDockWidgetArea | Qt.DockWidgetArea.LeftDockWidgetArea
+        )
         self.dock_tabs = QTabWidget()
-        dock.setWidget(self.dock_tabs)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        self.workflow_dock.setWidget(self.dock_tabs)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.workflow_dock)
 
         self._build_annotate_tab()
         self._build_train_tab()
@@ -478,169 +734,242 @@ class EPGAnnotationSuite(QMainWindow):
     def _build_annotate_tab(self):
         ana_tab = QWidget()
         ana_layout = QVBoxLayout(ana_tab)
+        ana_layout.setContentsMargins(6, 6, 6, 6)
+        ana_layout.setSpacing(6)
 
-        self.cursor_label = QLabel("Static Click: 0.00 s | Hover: 0.00 s [Target: Static]")
+        self.cursor_label = QLabel("Static: 0.00 s | Hover: 0.00 s")
         self.cursor_label.setStyleSheet("font-weight: bold; color: #4FC3F7;")
+        self.cursor_label.setToolTip("Current static click cursor and hover cursor timestamps")
+        self.cursor_label.setWordWrap(True)
         ana_layout.addWidget(self.cursor_label)
 
         view_mode_row = QHBoxLayout()
+        view_mode_row.setSpacing(4)
         view_mode_row.addWidget(QLabel("Trace View:"))
         self.ana_view_combo = QComboBox()
-        self.ana_view_combo.addItem("Compare Both (Manual Top + Pred Bottom)", "compare")
+        self.ana_view_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ana_view_combo.setMinimumContentsLength(10)
+        self.ana_view_combo.setToolTip("Choose which annotation tracks are rendered on the signal trace")
+        self.ana_view_combo.addItem("Compare Both", "compare")
         self.ana_view_combo.addItem("Manual .ANA Only", "manual")
         self.ana_view_combo.addItem("Predicted .ANA Only", "predicted")
         self.ana_view_combo.currentIndexChanged.connect(self._on_ana_view_mode_changed)
         view_mode_row.addWidget(self.ana_view_combo, stretch=1)
 
-        self.show_pred_col_chk = QCheckBox("Side-by-Side Pred Column")
+        self.show_pred_col_chk = QCheckBox("Pred Columns")
+        self.show_pred_col_chk.setToolTip("Show or hide side-by-side Predicted .ANA comparison columns in the table")
         self.show_pred_col_chk.setChecked(True)
         self.show_pred_col_chk.toggled.connect(self.refresh_annotation_overlays)
         view_mode_row.addWidget(self.show_pred_col_chk)
         ana_layout.addLayout(view_mode_row)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(3)
         for code, spec in WAVEFORM_SPECS.items():
             if code in END_CODES:
                 continue
-            btn = QPushButton(f"[{spec['key']}] {spec['name']}")
-            btn.setStyleSheet(f"background-color: {spec['color']}; color: black; font-weight: bold;")
+            btn = ScalablePushButton(
+                f"[{spec['key']}] {spec['name']}",
+                bg_color=spec["color"],
+                fg_color="black",
+                bold=True,
+                tooltip=f"Insert {spec['name']} waveform marker at active cursor (Shortcut: {spec['key']})"
+            )
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             btn.clicked.connect(lambda checked, c=code: self.add_annotation_at_active_cursor(c))
             btn_row.addWidget(btn)
         ana_layout.addLayout(btn_row)
 
-        jump_hint = QLabel("💡 Tip: Click any 'Start (s)' timestamp cell below to jump directly to that location.")
-        jump_hint.setStyleSheet("color: #B0BEC5; font-size: 11px;")
-        ana_layout.addWidget(jump_hint)
-
         self.ana_table = QTableWidget(0, 6)
-        self.ana_table.setHorizontalHeaderLabels([
-            "Code", "Manual .ANA", "Start (s) [Click→Jump]", "Dur (s)", "Pred @ Start", "Nearest Pred Δt"
-        ])
+        self.ana_table.setWordWrap(False)
+        headers = ["Code", "Manual", "Start (s)", "Dur (s)", "Predicted", "Pred Δt"]
+        self.ana_table.setHorizontalHeaderLabels(headers)
+        header_tooltips = [
+            "Stylet+ numeric waveform code",
+            "Manual .ANA waveform label",
+            "Transition start timestamp in seconds (click cell to jump view to timestamp)",
+            "Bout duration in seconds",
+            "AI predicted waveform state at this transition timestamp",
+            "Time distance to the nearest predicted transition boundary"
+        ]
+        for col_idx, h_tip in enumerate(header_tooltips):
+            h_item = self.ana_table.horizontalHeaderItem(col_idx)
+            if h_item is not None:
+                h_item.setToolTip(h_tip)
+
         self.ana_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        # Single-click on Start (s) (column 2) or double-click anywhere jumps to that timestamp
+        self.ana_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        self.ana_table.verticalHeader().setDefaultSectionSize(23)
         self.ana_table.cellClicked.connect(self._on_ana_table_cell_clicked)
         self.ana_table.cellDoubleClicked.connect(self._jump_to_annotation_row)
-        ana_layout.addWidget(self.ana_table)
+        ana_layout.addWidget(self.ana_table, stretch=1)
 
-        manage_row = QHBoxLayout()
-        del_btn = QPushButton("Delete Selected Row")
+        # 2x2 Grid for Annotation Management
+        manage_grid = QGridLayout()
+        manage_grid.setSpacing(4)
+
+        del_btn = ScalablePushButton(
+            "Delete Row",
+            tooltip="Delete the currently selected annotation row from the active track"
+        )
+        del_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         del_btn.clicked.connect(self.delete_selected_annotation)
-        manage_row.addWidget(del_btn)
+        manage_grid.addWidget(del_btn, 0, 0)
 
-        clear_man_btn = QPushButton("Clear Manual .ANA")
-        clear_man_btn.clicked.connect(self.clear_manual_annotations)
-        manage_row.addWidget(clear_man_btn)
-
-        clear_pred_btn = QPushButton("Clear Pred .ANA")
-        clear_pred_btn.clicked.connect(self.clear_predicted_annotations)
-        manage_row.addWidget(clear_pred_btn)
-
-        accept_pred_btn = QPushButton("Accept Pred → Manual")
-        accept_pred_btn.setStyleSheet("background-color: #66BB6A; color: black; font-weight: bold;")
+        accept_pred_btn = ScalablePushButton(
+            "Accept Pred → Manual",
+            bg_color="#66BB6A",
+            fg_color="black",
+            bold=True,
+            tooltip="Copy all predicted markers into the editable Manual .ANA track"
+        )
+        accept_pred_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         accept_pred_btn.clicked.connect(self.accept_predictions_to_manual)
-        manage_row.addWidget(accept_pred_btn)
-        ana_layout.addLayout(manage_row)
+        manage_grid.addWidget(accept_pred_btn, 0, 1)
 
-        io_row = QHBoxLayout()
-        load_ana_btn = QPushButton("Load Manual .ANA")
+        clear_man_btn = ScalablePushButton(
+            "Clear Manual .ANA",
+            tooltip="Reset Manual .ANA annotations on the current recording"
+        )
+        clear_man_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        clear_man_btn.clicked.connect(self.clear_manual_annotations)
+        manage_grid.addWidget(clear_man_btn, 1, 0)
+
+        clear_pred_btn = ScalablePushButton(
+            "Clear Pred .ANA",
+            tooltip="Clear Predicted .ANA annotations from the current view"
+        )
+        clear_pred_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        clear_pred_btn.clicked.connect(self.clear_predicted_annotations)
+        manage_grid.addWidget(clear_pred_btn, 1, 1)
+
+        ana_layout.addLayout(manage_grid)
+
+        # 2-Row Grid for .ANA File I/O
+        io_grid = QGridLayout()
+        io_grid.setSpacing(4)
+
+        load_ana_btn = ScalablePushButton(
+            "Load Manual .ANA",
+            tooltip="Load a ground-truth or manual Stylet+ .ANA file"
+        )
+        load_ana_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         load_ana_btn.clicked.connect(self.load_ana_dialog)
-        load_pred_btn = QPushButton("Load Pred .ANA (Compare)")
-        load_pred_btn.clicked.connect(self.load_predicted_ana_dialog)
-        save_ana_btn = QPushButton("Save Manual .ANA (Ctrl+S)")
-        save_ana_btn.setStyleSheet("font-weight: bold;")
-        save_ana_btn.clicked.connect(self.save_ana_dialog)
-        io_row.addWidget(load_ana_btn)
-        io_row.addWidget(load_pred_btn)
-        io_row.addWidget(save_ana_btn)
-        ana_layout.addLayout(io_row)
+        io_grid.addWidget(load_ana_btn, 0, 0)
 
-        self.dock_tabs.addTab(ana_tab, "1. Annotate (.ANA)")
+        load_pred_btn = ScalablePushButton(
+            "Load Pred .ANA",
+            tooltip="Load a predicted .ANA file into the comparison track"
+        )
+        load_pred_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        load_pred_btn.clicked.connect(self.load_predicted_ana_dialog)
+        io_grid.addWidget(load_pred_btn, 0, 1)
+
+        save_ana_btn = ScalablePushButton(
+            "Save Manual .ANA",
+            bold=True,
+            tooltip="Save Manual .ANA annotations to disk (Shortcut: Ctrl+S)"
+        )
+        save_ana_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        save_ana_btn.clicked.connect(self.save_ana_dialog)
+        io_grid.addWidget(save_ana_btn, 1, 0, 1, 2)
+
+        ana_layout.addLayout(io_grid)
+
+        self.dock_tabs.addTab(ana_tab, "Annotate")
 
     def _build_train_tab(self):
         train_scroll = QScrollArea()
         train_scroll.setWidgetResizable(True)
+        train_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         train_tab = QWidget()
         layout = QVBoxLayout(train_tab)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
 
-        # Group 1: Directories, Run Name & Retrain/Resume Checkpoint Selector
-        dir_group = QGroupBox("1. Dataset, Run Name & Checkpoint Retraining")
+        # Group 1: Directories, Run Name & Checkpoint Retraining
+        dir_group = QGroupBox("Dataset & Checkpoints")
         dir_form = QFormLayout(dir_group)
+        dir_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         data_row = QHBoxLayout()
         self.train_data_edit = QLineEdit(self.data_dir)
-        data_browse_btn = QPushButton("Browse...")
+        data_browse_btn = ScalablePushButton("Browse...", tooltip="Select folder containing paired EPG and .ANA files")
         data_browse_btn.clicked.connect(self.browse_training_data_dir)
-        data_row.addWidget(self.train_data_edit)
+        data_row.addWidget(self.train_data_edit, stretch=1)
         data_row.addWidget(data_browse_btn)
         dir_form.addRow("Data Folder:", data_row)
 
-        self.dataset_summary_lbl = QLabel("Scanning epgData/ for paired .D0x + .ANA files...")
+        self.dataset_summary_lbl = QLabel("Scanning epgData/...")
         self.dataset_summary_lbl.setStyleSheet("color: #81C784; font-weight: bold;")
         self.dataset_summary_lbl.setWordWrap(True)
         dir_form.addRow("Discovered:", self.dataset_summary_lbl)
 
         models_row = QHBoxLayout()
         self.models_dir_edit = QLineEdit(self.models_dir)
-        models_browse_btn = QPushButton("Browse...")
+        models_browse_btn = ScalablePushButton("Browse...", tooltip="Select output directory for trained model runs")
         models_browse_btn.clicked.connect(self.browse_models_output_dir)
-        models_row.addWidget(self.models_dir_edit)
+        models_row.addWidget(self.models_dir_edit, stretch=1)
         models_row.addWidget(models_browse_btn)
         dir_form.addRow("Models Dir:", models_row)
 
         self.model_name_edit = QLineEdit("r_padi_spectral_v1")
-        dir_form.addRow("Model Run Name:", self.model_name_edit)
+        dir_form.addRow("Run Name:", self.model_name_edit)
 
         self.exp_notes_edit = QLineEdit("")
-        self.exp_notes_edit.setPlaceholderText("Optional notes saved to model_metadata.json...")
+        self.exp_notes_edit.setPlaceholderText("Optional experiment notes...")
         dir_form.addRow("Run Notes:", self.exp_notes_edit)
 
-        # Retrain / Fine-Tune from Checkpoint Controls
-        self.resume_chk = QCheckBox("🔒 Retrain / Fine-Tune from Existing Checkpoint (Locks Architecture Params)")
+        self.resume_chk = QCheckBox("Retrain / Fine-Tune from Checkpoint")
+        self.resume_chk.setToolTip(
+            "Initialize weights from an existing checkpoint and lock structural architecture hyperparameters"
+        )
         self.resume_chk.setStyleSheet("font-weight: bold; color: #FFD54F;")
         self.resume_chk.toggled.connect(self._on_resume_checkpoint_toggled)
         dir_form.addRow(self.resume_chk)
 
         resume_row = QHBoxLayout()
         self.resume_ckpt_combo = QComboBox()
+        self.resume_ckpt_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.resume_ckpt_combo.setMinimumContentsLength(10)
         self.resume_ckpt_combo.setEnabled(False)
         self.resume_ckpt_combo.currentIndexChanged.connect(self._on_resume_checkpoint_selected)
-        self.resume_browse_btn = QPushButton("Browse .pt...")
+        self.resume_browse_btn = ScalablePushButton("Browse .pt...", tooltip="Select a PyTorch .pt checkpoint file")
         self.resume_browse_btn.setEnabled(False)
         self.resume_browse_btn.clicked.connect(self.browse_resume_checkpoint_file)
         resume_row.addWidget(self.resume_ckpt_combo, stretch=1)
         resume_row.addWidget(self.resume_browse_btn)
-        dir_form.addRow("Base Checkpoint:", resume_row)
+        dir_form.addRow("Base Ckpt:", resume_row)
 
         layout.addWidget(dir_group)
 
-        # Group 2: Context-Sensitive Architecture Hyperparameters
-        self.arch_group = QGroupBox("2. Model Architecture & Specific Hyperparameters")
+        # Group 2: Model Architecture
+        self.arch_group = QGroupBox("Model Architecture")
         arch_form = QFormLayout(self.arch_group)
+        arch_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         self.train_arch_combo = QComboBox()
-        self.train_arch_combo.addItem(
-            "MultiScaleSpectralEPGNet (8-Band Spectral + Micro/Meso/Macro Zoom) [Recommended]",
-            "spectral_zoom_net"
-        )
-        self.train_arch_combo.addItem("ContextEPGNet (4-Ch Stem + 1D U-Net + Transformer)", "context_unet")
-        self.train_arch_combo.addItem("EPGUNet1D (4-Ch Stem + Dense Sample 1D U-Net)", "unet1d")
-        self.train_arch_combo.addItem("DiscoCNN1D (DiscoEPG 1024-sample Window Classifier)", "disco_cnn")
+        self.train_arch_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.train_arch_combo.setMinimumContentsLength(12)
+        self.train_arch_combo.addItem("MultiScaleSpectralEPGNet", "spectral_zoom_net")
+        self.train_arch_combo.addItem("ContextEPGNet", "context_unet")
+        self.train_arch_combo.addItem("EPGUNet1D", "unet1d")
+        self.train_arch_combo.addItem("DiscoCNN1D", "disco_cnn")
         self.train_arch_combo.currentIndexChanged.connect(self._on_architecture_selection_changed)
         arch_form.addRow("Architecture:", self.train_arch_combo)
 
         self.arch_desc_lbl = QLabel("")
         self.arch_desc_lbl.setWordWrap(True)
         self.arch_desc_lbl.setStyleSheet(
-            "background-color: #1E293B; color: #81D4FA; font-size: 11px; padding: 6px; border-radius: 4px;"
+            "background-color: #1E293B; color: #81D4FA; padding: 6px; border-radius: 4px;"
         )
         arch_form.addRow(self.arch_desc_lbl)
 
-        # Shared Capacity Row (Base Channels + Dropout)
         ch_drop_row = QHBoxLayout()
         self.base_ch_combo = QComboBox()
         for ch_val in [16, 32, 48, 64]:
-            self.base_ch_combo.addItem(f"{ch_val} channels", ch_val)
-        self.base_ch_combo.setCurrentIndex(1)  # Default 32
+            self.base_ch_combo.addItem(f"{ch_val} ch", ch_val)
+        self.base_ch_combo.setCurrentIndex(1)
 
         self.dropout_spin = QDoubleSpinBox()
         self.dropout_spin.setRange(0.0, 0.6)
@@ -648,13 +977,12 @@ class EPGAnnotationSuite(QMainWindow):
         self.dropout_spin.setDecimals(2)
         self.dropout_spin.setValue(0.20)
 
-        ch_drop_row.addWidget(QLabel("Base Channels:"))
-        ch_drop_row.addWidget(self.base_ch_combo)
+        ch_drop_row.addWidget(QLabel("Channels:"))
+        ch_drop_row.addWidget(self.base_ch_combo, stretch=1)
         ch_drop_row.addWidget(QLabel("Dropout:"))
-        ch_drop_row.addWidget(self.dropout_spin)
-        arch_form.addRow("Shared Capacity:", ch_drop_row)
+        ch_drop_row.addWidget(self.dropout_spin, stretch=1)
+        arch_form.addRow("Capacity:", ch_drop_row)
 
-        # Spectral Zoom Net Specific Row (Meso TCN Blocks + Macro BiGRU Dim)
         self.spectral_params_widget = QWidget()
         spec_row = QHBoxLayout(self.spectral_params_widget)
         spec_row.setContentsMargins(0, 0, 0, 0)
@@ -665,16 +993,15 @@ class EPGAnnotationSuite(QMainWindow):
         self.macro_dim_combo = QComboBox()
         for m_val in [32, 64, 96, 128]:
             self.macro_dim_combo.addItem(f"{m_val} dim", m_val)
-        self.macro_dim_combo.setCurrentIndex(1)  # Default 64
+        self.macro_dim_combo.setCurrentIndex(1)
         self.macro_dim_combo.setToolTip("Hidden dimension of the Macro-scale (5.0s) bidirectional GRU context stream")
-        spec_row.addWidget(QLabel("Meso TCN Blocks:"))
-        spec_row.addWidget(self.tcn_blocks_spin)
-        spec_row.addWidget(QLabel("Macro BiGRU Dim:"))
-        spec_row.addWidget(self.macro_dim_combo)
+        spec_row.addWidget(QLabel("TCN Blocks:"))
+        spec_row.addWidget(self.tcn_blocks_spin, stretch=1)
+        spec_row.addWidget(QLabel("Macro Dim:"))
+        spec_row.addWidget(self.macro_dim_combo, stretch=1)
         self.spectral_params_lbl = QLabel("Spectral Zoom:")
         arch_form.addRow(self.spectral_params_lbl, self.spectral_params_widget)
 
-        # ContextEPGNet Specific Row (Transformer Layers + Attention Heads)
         self.transformer_params_widget = QWidget()
         tf_row = QHBoxLayout(self.transformer_params_widget)
         tf_row.setContentsMargins(0, 0, 0, 0)
@@ -685,38 +1012,42 @@ class EPGAnnotationSuite(QMainWindow):
         for h_val in [2, 4, 8]:
             self.tf_heads_combo.addItem(f"{h_val} heads", h_val)
         self.tf_heads_combo.setCurrentIndex(1)
-        tf_row.addWidget(QLabel("Transformer Layers:"))
-        tf_row.addWidget(self.tf_layers_spin)
-        tf_row.addWidget(QLabel("Attn Heads:"))
-        tf_row.addWidget(self.tf_heads_combo)
+        tf_row.addWidget(QLabel("Layers:"))
+        tf_row.addWidget(self.tf_layers_spin, stretch=1)
+        tf_row.addWidget(QLabel("Heads:"))
+        tf_row.addWidget(self.tf_heads_combo, stretch=1)
         self.transformer_params_lbl = QLabel("Transformer:")
         arch_form.addRow(self.transformer_params_lbl, self.transformer_params_widget)
 
         layout.addWidget(self.arch_group)
 
-        # Group 3: Windowing, Split Strategy, Checkpoint Metric & Optimizer
-        hp_group = QGroupBox("3. Context Window, Validation Split & Optimizer Hyperparameters")
+        # Group 3: Training Hyperparameters
+        hp_group = QGroupBox("Training Hyperparameters")
         hp_form = QFormLayout(hp_group)
+        hp_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         win_stride_row = QHBoxLayout()
         self.win_spin = QSpinBox()
         self.win_spin.setRange(1024, 60000)
         self.win_spin.setSingleStep(1000)
-        self.win_spin.setValue(12000)  # Default 120 seconds (2 minutes of context)
-        self.win_spin.setToolTip("Window size in samples (12000 = 120s @ 100Hz so model sees full feeding progression)")
+        self.win_spin.setValue(12000)
+        self.win_spin.setToolTip("Sliding window length in samples (12000 = 120s @ 100Hz)")
         self.stride_spin = QSpinBox()
         self.stride_spin.setRange(512, 60000)
         self.stride_spin.setSingleStep(1000)
-        self.stride_spin.setValue(6000)  # Default 60s stride
-        win_stride_row.addWidget(QLabel("Window (samples):"))
-        win_stride_row.addWidget(self.win_spin)
+        self.stride_spin.setValue(6000)
+        self.stride_spin.setToolTip("Sliding window stride in samples")
+        win_stride_row.addWidget(QLabel("Win:"))
+        win_stride_row.addWidget(self.win_spin, stretch=1)
         win_stride_row.addWidget(QLabel("Stride:"))
-        win_stride_row.addWidget(self.stride_spin)
-        hp_form.addRow("Context Window:", win_stride_row)
+        win_stride_row.addWidget(self.stride_spin, stretch=1)
+        hp_form.addRow("Windowing:", win_stride_row)
 
         self.split_mode_combo = QComboBox()
-        self.split_mode_combo.addItem("Contiguous Block Split per Recording (Balanced Classes)", "contiguous_block")
-        self.split_mode_combo.addItem("Whole Recording Split (Hold Out Entire Files)", "recording_level")
+        self.split_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.split_mode_combo.setMinimumContentsLength(12)
+        self.split_mode_combo.addItem("Contiguous Block Split per Recording", "contiguous_block")
+        self.split_mode_combo.addItem("Whole Recording Split", "recording_level")
         hp_form.addRow("Split Mode:", self.split_mode_combo)
 
         split_seed_row = QHBoxLayout()
@@ -729,18 +1060,18 @@ class EPGAnnotationSuite(QMainWindow):
         self.seed_spin.setRange(0, 99999)
         self.seed_spin.setValue(42)
         split_seed_row.addWidget(QLabel("Val Split:"))
-        split_seed_row.addWidget(self.val_split_spin)
+        split_seed_row.addWidget(self.val_split_spin, stretch=1)
         split_seed_row.addWidget(QLabel("Seed:"))
-        split_seed_row.addWidget(self.seed_spin)
-        hp_form.addRow("Val Fraction:", split_seed_row)
+        split_seed_row.addWidget(self.seed_spin, stretch=1)
+        hp_form.addRow("Validation:", split_seed_row)
 
         self.ckpt_metric_combo = QComboBox()
-        self.ckpt_metric_combo.addItem(
-            "Combined Segmentation Score (0.40 mIoU + 0.35 Macro F1 + 0.25 Event F1@50) [Recommended]",
-            "combined_score"
-        )
-        self.ckpt_metric_combo.addItem("Validation Loss (Cross-Entropy + Boundary Loss)", "val_loss")
-        hp_form.addRow("Best Ckpt Metric:", self.ckpt_metric_combo)
+        self.ckpt_metric_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.ckpt_metric_combo.setMinimumContentsLength(12)
+        self.ckpt_metric_combo.setToolTip("Metric used to select best_model.pt")
+        self.ckpt_metric_combo.addItem("Combined Segmentation Score", "combined_score")
+        self.ckpt_metric_combo.addItem("Validation Loss", "val_loss")
+        hp_form.addRow("Ckpt Metric:", self.ckpt_metric_combo)
 
         ep_pat_row = QHBoxLayout()
         self.epochs_spin = QSpinBox()
@@ -749,10 +1080,10 @@ class EPGAnnotationSuite(QMainWindow):
         self.patience_spin = QSpinBox()
         self.patience_spin.setRange(0, 100)
         self.patience_spin.setValue(8)
-        ep_pat_row.addWidget(QLabel("Max Epochs:"))
-        ep_pat_row.addWidget(self.epochs_spin)
-        ep_pat_row.addWidget(QLabel("Plateau Patience:"))
-        ep_pat_row.addWidget(self.patience_spin)
+        ep_pat_row.addWidget(QLabel("Epochs:"))
+        ep_pat_row.addWidget(self.epochs_spin, stretch=1)
+        ep_pat_row.addWidget(QLabel("Patience:"))
+        ep_pat_row.addWidget(self.patience_spin, stretch=1)
         hp_form.addRow("Schedule:", ep_pat_row)
 
         opt_row = QHBoxLayout()
@@ -770,15 +1101,17 @@ class EPGAnnotationSuite(QMainWindow):
         self.wd_spin.setSingleStep(0.0001)
         self.wd_spin.setValue(0.0001)
         opt_row.addWidget(QLabel("Batch:"))
-        opt_row.addWidget(self.batch_spin)
+        opt_row.addWidget(self.batch_spin, stretch=1)
         opt_row.addWidget(QLabel("LR:"))
-        opt_row.addWidget(self.lr_spin)
+        opt_row.addWidget(self.lr_spin, stretch=1)
         opt_row.addWidget(QLabel("WD:"))
-        opt_row.addWidget(self.wd_spin)
+        opt_row.addWidget(self.wd_spin, stretch=1)
         hp_form.addRow("AdamW:", opt_row)
 
         sched_cw_row = QHBoxLayout()
         self.sched_combo = QComboBox()
+        self.sched_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.sched_combo.setMinimumContentsLength(10)
         self.sched_combo.addItem("Warmup + CosineAnnealingLR", "cosine")
         self.sched_combo.addItem("Warmup + ReduceLROnPlateau", "plateau")
         self.sched_combo.addItem("Warmup + StepLR", "step")
@@ -790,48 +1123,65 @@ class EPGAnnotationSuite(QMainWindow):
         self.cw_power_spin.setDecimals(2)
         self.cw_power_spin.setValue(0.25)
 
-        sched_cw_row.addWidget(QLabel("Sched:"))
-        sched_cw_row.addWidget(self.sched_combo)
-        sched_cw_row.addWidget(QLabel("Class Wt Power:"))
+        sched_cw_row.addWidget(self.sched_combo, stretch=1)
+        sched_cw_row.addWidget(QLabel("Wt Pow:"))
         sched_cw_row.addWidget(self.cw_power_spin)
         hp_form.addRow("LR & Balance:", sched_cw_row)
 
         gram_row = QHBoxLayout()
-        self.grammar_loss_chk = QCheckBox("Change-Only Grammar Loss (C→pd→C, E1→E2)")
+        self.grammar_loss_chk = QCheckBox("Syntax Grammar Loss")
+        self.grammar_loss_chk.setToolTip("Apply transition syntax regularization loss (C→pd→C, E1→E2)")
         self.grammar_loss_chk.setChecked(True)
         self.grammar_weight_spin = QDoubleSpinBox()
         self.grammar_weight_spin.setRange(0.0, 5.0)
         self.grammar_weight_spin.setSingleStep(0.05)
         self.grammar_weight_spin.setValue(0.25)
-        gram_row.addWidget(self.grammar_loss_chk)
-        gram_row.addWidget(QLabel("Weight:"))
+        gram_row.addWidget(self.grammar_loss_chk, stretch=1)
+        gram_row.addWidget(QLabel("Wt:"))
         gram_row.addWidget(self.grammar_weight_spin)
-        hp_form.addRow("Syntax Reg:", gram_row)
+        hp_form.addRow("Regularization:", gram_row)
 
-        self.auto_eval_chk = QCheckBox("Auto-Open Validation Evaluation Suite When Training Completes")
+        self.auto_eval_chk = QCheckBox("Auto-Open Evaluation Suite on Completion")
         self.auto_eval_chk.setChecked(True)
         hp_form.addRow(self.auto_eval_chk)
 
         layout.addWidget(hp_group)
 
         ctrl_row = QHBoxLayout()
-        self.start_train_btn = QPushButton("▶ Start PyTorch Training")
-        self.start_train_btn.setStyleSheet(
-            "background-color: #4CAF50; color: black; font-weight: bold; padding: 7px;"
+        ctrl_row.setSpacing(5)
+        self.start_train_btn = ScalablePushButton(
+            "▶ Start Training",
+            bg_color="#4CAF50",
+            fg_color="black",
+            bold=True,
+            tooltip="Start PyTorch training session"
         )
+        self.start_train_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.start_train_btn.clicked.connect(self.start_training_session)
-        ctrl_row.addWidget(self.start_train_btn)
+        ctrl_row.addWidget(self.start_train_btn, stretch=2)
 
-        self.stop_train_btn = QPushButton("■ Stop Early")
-        self.stop_train_btn.setStyleSheet("background-color: #EF5350; color: black; font-weight: bold; padding: 7px;")
+        self.stop_train_btn = ScalablePushButton(
+            "■ Stop Early",
+            bg_color="#EF5350",
+            fg_color="black",
+            bold=True,
+            tooltip="Stop training after the current batch and save checkpoint"
+        )
+        self.stop_train_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.stop_train_btn.setEnabled(False)
         self.stop_train_btn.clicked.connect(self.stop_training_session)
-        ctrl_row.addWidget(self.stop_train_btn)
+        ctrl_row.addWidget(self.stop_train_btn, stretch=1)
 
-        eval_btn = QPushButton("📊 Evaluation Suite")
-        eval_btn.setStyleSheet("background-color: #AB47BC; color: white; font-weight: bold; padding: 7px;")
+        eval_btn = ScalablePushButton(
+            "Evaluation Suite",
+            bg_color="#AB47BC",
+            fg_color="white",
+            bold=True,
+            tooltip="Open Model Evaluation & DiscoEPG Overlap Suite (Shortcut: Ctrl+E)"
+        )
+        eval_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         eval_btn.clicked.connect(lambda: self.open_evaluation_suite_dialog())
-        ctrl_row.addWidget(eval_btn)
+        ctrl_row.addWidget(eval_btn, stretch=1)
         layout.addLayout(ctrl_row)
 
         self.train_progress = QProgressBar()
@@ -843,21 +1193,23 @@ class EPGAnnotationSuite(QMainWindow):
         self.train_status_lbl.setWordWrap(True)
         layout.addWidget(self.train_status_lbl)
 
-        self.loss_plot = pg.PlotWidget(title="Live PyTorch Training Monitor (★ Marks Best Checkpoint)")
-        self.loss_plot.setMinimumHeight(185)
+        self.loss_plot = pg.PlotWidget(title="Training Monitor")
+        self._configure_fast_plot(self.loss_plot)
+        self.loss_plot.setMinimumHeight(175)
+        self.loss_plot.setToolTip("Live batch/epoch loss and validation Macro F1 curves (★ marks best checkpoint)")
         self.loss_plot.setLabel("bottom", "Epoch")
         self.loss_plot.setLabel("left", "Loss / F1 Score")
         self.loss_plot.showGrid(x=True, y=True, alpha=0.3)
         self.loss_plot.addLegend(offset=(10, 10))
 
         self.batch_loss_curve = self.loss_plot.plot(
-            pen=pg.mkPen(QColor(41, 182, 246, 130), width=1.2), name="Live Batch Loss"
+            pen=pg.mkPen(QColor(41, 182, 246, 130), width=1), name="Live Batch Loss"
         )
         self.train_loss_curve = self.loss_plot.plot(
-            pen=pg.mkPen("#29B6F6", width=2.2), symbol="o", symbolSize=6, symbolBrush="#29B6F6", name="Train Loss"
+            pen=pg.mkPen("#29B6F6", width=2), symbol="o", symbolSize=6, symbolBrush="#29B6F6", name="Train Loss"
         )
         self.val_loss_curve = self.loss_plot.plot(
-            pen=pg.mkPen("#FFA726", width=2.2), symbol="s", symbolSize=6, symbolBrush="#FFA726", name="Val Loss"
+            pen=pg.mkPen("#FFA726", width=2), symbol="s", symbolSize=6, symbolBrush="#FFA726", name="Val Loss"
         )
         self.val_f1_curve = self.loss_plot.plot(
             pen=pg.mkPen("#66BB6A", width=2, style=Qt.PenStyle.DashLine),
@@ -869,21 +1221,29 @@ class EPGAnnotationSuite(QMainWindow):
         layout.addWidget(self.loss_plot)
 
         train_scroll.setWidget(train_tab)
-        self.dock_tabs.addTab(train_scroll, "2. Train Model")
+        self.dock_tabs.addTab(train_scroll, "Train Model")
 
     def _build_inference_tab(self):
+        inf_scroll = QScrollArea()
+        inf_scroll.setWidgetResizable(True)
+        inf_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         inf_tab = QWidget()
         layout = QVBoxLayout(inf_tab)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
 
-        sel_group = QGroupBox("Select Trained Checkpoint (Locked Model Hyperparameters Auto-Loaded)")
+        sel_group = QGroupBox("Trained Checkpoint")
         sel_layout = QVBoxLayout(sel_group)
 
         combo_row = QHBoxLayout()
         self.trained_model_combo = QComboBox()
+        self.trained_model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.trained_model_combo.setMinimumContentsLength(12)
+        self.trained_model_combo.setToolTip("Select a trained model checkpoint from models/")
         self.trained_model_combo.currentIndexChanged.connect(self._on_selected_model_changed)
         combo_row.addWidget(self.trained_model_combo, stretch=1)
 
-        refresh_btn = QPushButton("↻ Refresh")
+        refresh_btn = ScalablePushButton("↻ Refresh", tooltip="Rescan models/ directory for checkpoints")
         refresh_btn.clicked.connect(self.refresh_trained_models_list)
         combo_row.addWidget(refresh_btn)
         sel_layout.addLayout(combo_row)
@@ -891,11 +1251,12 @@ class EPGAnnotationSuite(QMainWindow):
         self.model_info_lbl = QLabel("No trained models found in models/ yet.")
         self.model_info_lbl.setWordWrap(True)
         self.model_info_lbl.setStyleSheet(
-            "background-color: #1E293B; color: #81D4FA; font-size: 11px; padding: 6px; border-radius: 4px;"
+            "background-color: #1E293B; color: #81D4FA; padding: 6px; border-radius: 4px;"
         )
         sel_layout.addWidget(self.model_info_lbl)
 
-        self.viterbi_grammar_chk = QCheckBox(
+        self.viterbi_grammar_chk = QCheckBox("Use Viterbi Grammar Decoder")
+        self.viterbi_grammar_chk.setToolTip(
             "Apply Boundary-Guided Duration-Prior Viterbi Grammar Decoder (NP→C, C→pd→C, E1→E2)"
         )
         self.viterbi_grammar_chk.setChecked(True)
@@ -903,60 +1264,77 @@ class EPGAnnotationSuite(QMainWindow):
         sel_layout.addWidget(self.viterbi_grammar_chk)
 
         post_row = QHBoxLayout()
-        post_row.addWidget(QLabel("Min Bout Filter (s):"))
+        post_row.addWidget(QLabel("Min Bout (s):"))
         self.min_bout_spin = QDoubleSpinBox()
         self.min_bout_spin.setRange(0.2, 30.0)
         self.min_bout_spin.setSingleStep(0.5)
         self.min_bout_spin.setValue(2.0)
         self.min_bout_spin.setToolTip(
-            "Base minimum duration (s) for 'pd'; sustained states (E2, G, F, E1) automatically scale higher to prevent fragmentation"
+            "Base minimum bout duration (s) for short waveforms; sustained states scale proportionally"
         )
-        post_row.addWidget(self.min_bout_spin)
+        post_row.addWidget(self.min_bout_spin, stretch=1)
 
-        post_row.addWidget(QLabel("Viterbi Persistence Scale:"))
+        post_row.addWidget(QLabel("Persistence:"))
         self.persistence_spin = QDoubleSpinBox()
         self.persistence_spin.setRange(0.2, 5.0)
         self.persistence_spin.setSingleStep(0.2)
         self.persistence_spin.setValue(1.0)
         self.persistence_spin.setToolTip(
-            "Scales class self-persistence in Viterbi decoding (increase to 1.5-2.5 for even fewer/longer bouts)"
+            "Scales state self-persistence in Viterbi decoding (increase to 1.5–2.5 for fewer/longer bouts)"
         )
-        post_row.addWidget(self.persistence_spin)
+        post_row.addWidget(self.persistence_spin, stretch=1)
         sel_layout.addLayout(post_row)
 
         layout.addWidget(sel_group)
 
-        run_curr_btn = QPushButton("▶ Run Inference on Current Signal (Populates Predicted .ANA Track)")
-        run_curr_btn.setStyleSheet(
-            "background-color: #29B6F6; color: black; font-weight: bold; padding: 8px;"
+        run_curr_btn = ScalablePushButton(
+            "▶ Run Inference on Signal",
+            bg_color="#29B6F6",
+            fg_color="black",
+            bold=True,
+            tooltip="Run AI inference on the currently loaded signal and populate the Predicted .ANA track"
         )
+        run_curr_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        run_curr_btn.setMinimumHeight(30)
         run_curr_btn.clicked.connect(self.trigger_ai_inference_on_current)
         layout.addWidget(run_curr_btn)
 
-        batch_btn = QPushButton("⚡ Batch Predict Folder of EPG Files -> Save _pred.ANA Files...")
-        batch_btn.setStyleSheet("font-weight: bold; padding: 6px;")
+        batch_btn = ScalablePushButton(
+            "Batch Predict Folder...",
+            bold=True,
+            tooltip="Run batch inference on a folder of EPG files and save _pred.ANA files"
+        )
+        batch_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        batch_btn.setMinimumHeight(28)
         batch_btn.clicked.connect(self.run_batch_folder_inference)
         layout.addWidget(batch_btn)
 
-        eval_suite_btn = QPushButton("📊 Open Model Evaluation & DiscoEPG Overlap Suite (Ctrl+E)")
-        eval_suite_btn.setStyleSheet(
-            "background-color: #AB47BC; color: white; font-weight: bold; padding: 7px;"
+        eval_suite_btn = ScalablePushButton(
+            "Evaluation Suite",
+            bg_color="#AB47BC",
+            fg_color="white",
+            bold=True,
+            tooltip="Open Model Evaluation & DiscoEPG Overlap Suite (Shortcut: Ctrl+E)"
         )
+        eval_suite_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        eval_suite_btn.setMinimumHeight(28)
         eval_suite_btn.clicked.connect(lambda: self.open_evaluation_suite_dialog())
         layout.addWidget(eval_suite_btn)
 
         self.ai_log = QTextEdit()
         self.ai_log.setReadOnly(True)
-        self.ai_log.setPlaceholderText("Training, Evaluation & Inference logs will appear here...")
-        layout.addWidget(self.ai_log)
+        self.ai_log.setPlaceholderText("Training, Evaluation & Inference logs...")
+        layout.addWidget(self.ai_log, stretch=1)
 
-        self.dock_tabs.addTab(inf_tab, "3. Inference & Eval")
+        inf_scroll.setWidget(inf_tab)
+        self.dock_tabs.addTab(inf_scroll, "Inference & Eval")
 
     def _build_menu_and_shortcuts(self):
         menubar = self.menuBar()
 
+        # File Menu
         file_menu = menubar.addMenu("&File")
-        open_act = QAction("Open Raw EPG (epgData/)...", self)
+        open_act = QAction("Open Recording...", self)
         open_act.setShortcut(QKeySequence.StandardKey.Open)
         open_act.triggered.connect(self.open_signal_dialog)
         file_menu.addAction(open_act)
@@ -977,7 +1355,7 @@ class EPGAnnotationSuite(QMainWindow):
         load_ana_act.triggered.connect(self.load_ana_dialog)
         file_menu.addAction(load_ana_act)
 
-        load_pred_act = QAction("Load Predicted .ANA File (For Side-by-Side Comparison)...", self)
+        load_pred_act = QAction("Load Predicted .ANA File...", self)
         load_pred_act.triggered.connect(self.load_predicted_ana_dialog)
         file_menu.addAction(load_pred_act)
 
@@ -994,19 +1372,52 @@ class EPGAnnotationSuite(QMainWindow):
         save_act.triggered.connect(self.save_ana_dialog)
         file_menu.addAction(save_act)
 
+        # View Menu (Restores closed/floated Workflow Dock & resets layout)
+        view_menu = menubar.addMenu("&View")
+
+        toggle_dock_act = self.workflow_dock.toggleViewAction()
+        toggle_dock_act.setText("Show Workflow Panel")
+        view_menu.addAction(toggle_dock_act)
+
+        restore_dock_act = QAction("Restore Workflow Panel to Side", self)
+        restore_dock_act.triggered.connect(self.restore_workflow_dock)
+        view_menu.addAction(restore_dock_act)
+
+        view_menu.addSeparator()
+
+        show_ana_tab_act = QAction("Show Annotate Tab", self)
+        show_ana_tab_act.triggered.connect(lambda: self.show_workflow_tab(0))
+        view_menu.addAction(show_ana_tab_act)
+
+        show_train_tab_act = QAction("Show Train Model Tab", self)
+        show_train_tab_act.triggered.connect(lambda: self.show_workflow_tab(1))
+        view_menu.addAction(show_train_tab_act)
+
+        show_inf_tab_act = QAction("Show Inference & Eval Tab", self)
+        show_inf_tab_act.triggered.connect(lambda: self.show_workflow_tab(2))
+        view_menu.addAction(show_inf_tab_act)
+
+        view_menu.addSeparator()
+
+        reset_layout_act = QAction("Reset Window & Plot Layout", self)
+        reset_layout_act.triggered.connect(self.reset_ui_layout)
+        view_menu.addAction(reset_layout_act)
+
+        # Evaluate Menu
         eval_menu = menubar.addMenu("&Evaluate")
-        open_eval_act = QAction("Open Model Evaluation & DiscoEPG Overlap Suite...", self)
+        open_eval_act = QAction("Open Evaluation Suite...", self)
         open_eval_act.setShortcut(QKeySequence("Ctrl+E"))
         open_eval_act.triggered.connect(lambda: self.open_evaluation_suite_dialog())
         eval_menu.addAction(open_eval_act)
 
+        # Options Menu
         options_menu = menubar.addMenu("&Options")
 
         fs_act = QAction(f"Set Sampling Rate (Current: {self.fs} Hz)...", self)
         fs_act.triggered.connect(lambda: self.configure_sampling_rate(fs_act))
         options_menu.addAction(fs_act)
 
-        y_span_act = QAction("Set Total Y-Axis View Span (±Y mV)...", self)
+        y_span_act = QAction("Set Y-Axis View Span (±Y mV)...", self)
         y_span_act.triggered.connect(self.configure_y_span_dialog)
         options_menu.addAction(y_span_act)
 
@@ -1014,7 +1425,7 @@ class EPGAnnotationSuite(QMainWindow):
         cursor_group = QActionGroup(self)
         cursor_group.setExclusive(True)
 
-        self.act_static_target = QAction("Static Click Cursor (Cyan) [Default]", self, checkable=True)
+        self.act_static_target = QAction("Static Click Cursor (Cyan)", self, checkable=True)
         self.act_static_target.setChecked(True)
         self.act_static_target.triggered.connect(lambda: self.set_annotation_cursor_mode("static"))
         cursor_group.addAction(self.act_static_target)
@@ -1027,7 +1438,7 @@ class EPGAnnotationSuite(QMainWindow):
 
         options_menu.addSeparator()
 
-        self.stitch_act = QAction("Stitch All Hourly Files (.D01–.D08) Into Continuous Multi-Hour Trace", self)
+        self.stitch_act = QAction("Stitch All Hourly Files (.D01–.D08) Into Continuous Trace", self)
         self.stitch_act.setCheckable(True)
         self.stitch_act.setChecked(self.stitch_all_hours)
         self.stitch_act.triggered.connect(self.toggle_stitch_all_hours)
@@ -1083,7 +1494,6 @@ class EPGAnnotationSuite(QMainWindow):
         self.resume_ckpt_combo.setEnabled(checked)
         self.resume_browse_btn.setEnabled(checked)
 
-        # Lock or unlock structural architecture controls so user cannot mismatch shapes
         structural_widgets = [
             self.train_arch_combo,
             self.base_ch_combo,
@@ -1096,10 +1506,10 @@ class EPGAnnotationSuite(QMainWindow):
             w.setEnabled(not checked)
 
         if checked:
-            self.arch_group.setTitle("2. Model Architecture (🔒 Locked to Selected Checkpoint)")
+            self.arch_group.setTitle("Model Architecture (Locked)")
             self._on_resume_checkpoint_selected()
         else:
-            self.arch_group.setTitle("2. Model Architecture & Specific Hyperparameters")
+            self.arch_group.setTitle("Model Architecture")
             self._on_architecture_selection_changed()
 
     def browse_resume_checkpoint_file(self):
@@ -1160,7 +1570,7 @@ class EPGAnnotationSuite(QMainWindow):
     def configure_y_span_dialog(self):
         val, ok = QInputDialog.getDouble(
             self,
-            "Set Total Y-Axis View Span (±Y mV)",
+            "Set Y-Axis View Span (±Y mV)",
             "Enter half-span Y (mV) so view covers [-Y, +Y] around Y-Center:",
             value=self.y_half_span_mv,
             min=0.05,
@@ -1224,7 +1634,7 @@ class EPGAnnotationSuite(QMainWindow):
         self.overview_widget.setYRange(ymin, ymax, padding=0.05)
 
         if hasattr(self, "y_range_label"):
-            self.y_range_label.setText(f"View: [{ymin:+.2f}, {ymax:+.2f}] mV")
+            self.y_range_label.setText(f"[{ymin:+.2f}, {ymax:+.2f}] mV")
 
         if sync_spinbox and hasattr(self, "y_span_spin"):
             self.y_span_spin.blockSignals(True)
@@ -1243,7 +1653,6 @@ class EPGAnnotationSuite(QMainWindow):
         for flag in self.flag_items:
             target_y = pred_y if flag.is_predicted else man_y
             flag.setPos(flag.pt.time_sec, target_y)
-            flag._sync_pixel_scale()
 
     # --- Clear / Compare / Manage Manual vs. Predicted .ANA Tracks ---
 
@@ -1280,7 +1689,7 @@ class EPGAnnotationSuite(QMainWindow):
 
     def load_predicted_ana_dialog(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Predicted .ANA File for Comparison", self.data_dir, "ANA Files (*.ANA *.ana *.txt);;All Files (*)"
+            self, "Load Predicted .ANA File", self.data_dir, "ANA Files (*.ANA *.ana *.txt);;All Files (*)"
         )
         if path:
             pts = EPGFileHandler.load_ana(path)
@@ -1337,7 +1746,7 @@ class EPGAnnotationSuite(QMainWindow):
         folder = self.train_data_edit.text().strip()
         paired = discover_paired_recordings(folder)
         if not paired:
-            self.dataset_summary_lbl.setText("0 paired recordings found (Need matching .D01/.csv + valid .ANA)")
+            self.dataset_summary_lbl.setText("0 paired recordings found")
             self.dataset_summary_lbl.setStyleSheet("color: #FFB74D; font-weight: bold;")
         else:
             total_pts = sum(p.num_transitions for p in paired)
@@ -1345,7 +1754,7 @@ class EPGAnnotationSuite(QMainWindow):
             if len(paired) > 3:
                 names_preview += ", ..."
             self.dataset_summary_lbl.setText(
-                f"{len(paired)} paired recording(s) ({total_pts:,} total .ANA markers) [{names_preview}]"
+                f"{len(paired)} paired recording(s) ({total_pts:,} markers) [{names_preview}]"
             )
             self.dataset_summary_lbl.setStyleSheet("color: #81C784; font-weight: bold;")
 
@@ -1382,7 +1791,7 @@ class EPGAnnotationSuite(QMainWindow):
         self.start_train_btn.setEnabled(False)
         self.stop_train_btn.setEnabled(True)
         self.train_progress.setValue(0)
-        self.train_status_lbl.setText("Stitching multi-hour recordings & building multi-scale windows...")
+        self.train_status_lbl.setText("Preparing recordings & building windows...")
 
         self.train_worker = TrainingWorkerThread(
             data_dir=data_folder,
@@ -1451,8 +1860,7 @@ class EPGAnnotationSuite(QMainWindow):
         self.best_ckpt_marker.setData([best_ep], [best_val_loss])
 
         self.train_status_lbl.setText(
-            f"Ep {epoch}: Train={tr_loss:.4f} | Val={val_loss:.4f} | Val F1={val_f1:.3f} "
-            f"[★ Best Checkpoint: Ep {best_ep}]"
+            f"Ep {epoch}: Train={tr_loss:.4f} | Val={val_loss:.4f} | Val F1={val_f1:.3f} [★ Best: Ep {best_ep}]"
         )
 
     def _on_training_finished(
@@ -1461,20 +1869,20 @@ class EPGAnnotationSuite(QMainWindow):
         self.start_train_btn.setEnabled(True)
         self.stop_train_btn.setEnabled(False)
         self.train_progress.setValue(100)
-        stop_tag = f"Early Stopped on Plateau -> Kept Epoch {best_epoch}" if stopped_early else f"Best Epoch {best_epoch}"
+        stop_tag = f"Early Stopped (Kept Ep {best_epoch})" if stopped_early else f"Best Ep {best_epoch}"
 
         or_pct = float(eval_metrics.get("overlap_rate_or", 0.0)) * 100.0
         miou_pct = float(eval_metrics.get("mean_iou", 0.0)) * 100.0
         ev50_pct = float(eval_metrics.get("event_f1_50", 0.0)) * 100.0
 
         self.train_status_lbl.setText(
-            f"Done! {stop_tag} | Overlap Rate (OR): {or_pct:.1f}% | mIoU: {miou_pct:.1f}% | Event F1@50: {ev50_pct:.1f}%"
+            f"Done! {stop_tag} | OR: {or_pct:.1f}% | mIoU: {miou_pct:.1f}% | Event F1@50: {ev50_pct:.1f}%"
         )
         self.ai_log.append(
-            f"[Training & Validation Eval Complete] {stop_tag}\n"
+            f"[Training Complete] {stop_tag}\n"
             f"  • DiscoEPG Overlap Rate (OR): {or_pct:.2f}%\n"
             f"  • Mean IoU: {miou_pct:.2f}% | Event F1@50%: {ev50_pct:.2f}%\n"
-            f"  • Saved best_model.pt, model_metadata.json & metrics.val.npz to: {run_dir}\n"
+            f"  • Saved artifacts to: {run_dir}\n"
         )
         self.refresh_trained_models_list()
 
@@ -1510,9 +1918,7 @@ class EPGAnnotationSuite(QMainWindow):
         self.resume_ckpt_combo.blockSignals(False)
 
         if self.trained_model_combo.count() == 0:
-            self.model_info_lbl.setText(
-                "No trained models found in models/ yet. Train a model in Tab 2 (or run untrained fallback)."
-            )
+            self.model_info_lbl.setText("No trained models found in models/ yet.")
 
     def _on_selected_model_changed(self, idx: int):
         ckpt_path = self.trained_model_combo.currentData()
@@ -1536,11 +1942,10 @@ class EPGAnnotationSuite(QMainWindow):
                     else f"Layers={cfg.get('transformer_layers', 2)}, Heads={cfg.get('transformer_heads', 4)}"
                 )
                 self.model_info_lbl.setText(
-                    f"🔒 Locked Checkpoint Specs: {os.path.basename(run_dir)}\n"
-                    f"  • Best Checkpoint: Epoch {best_ep} | Val Overlap (OR): {or_str} | "
-                    f"Macro F1: {best_vf1} | Event F1@50: {best_ev50}\n"
-                    f"  • Architecture: {arch} (ch={cfg.get('base_channels', 32)}, {extra_spec}) | "
-                    f"Window: {cfg.get('window_samples')} samples"
+                    f"Checkpoint: {os.path.basename(run_dir)} (Epoch {best_ep})\n"
+                    f"  • Val OR: {or_str} | Macro F1: {best_vf1} | Event F1@50: {best_ev50}\n"
+                    f"  • Arch: {arch} (ch={cfg.get('base_channels', 32)}, {extra_spec}) | "
+                    f"Win: {cfg.get('window_samples')} samples"
                 )
             except Exception:
                 pass
@@ -1555,7 +1960,7 @@ class EPGAnnotationSuite(QMainWindow):
         p_scale = self.persistence_spin.value()
         min_dur = self.min_bout_spin.value()
         self.ai_log.append(
-            f"[Inference] Running locked checkpoint best_model.pt "
+            f"[Inference] Running checkpoint "
             f"(Viterbi={use_viterbi}, Persistence={p_scale:.1f}, MinBout={min_dur:.1f}s)..."
         )
 
@@ -1578,8 +1983,7 @@ class EPGAnnotationSuite(QMainWindow):
         self.ana_view_combo.setCurrentIndex(0)
         self.refresh_annotation_overlays()
         self.ai_log.append(
-            f"[Inference Complete] {model_label} predicted {len(predicted_points)} consolidated .ANA transitions.\n"
-            f"  -> Displayed in Predicted .ANA track (click 'Accept Pred -> Manual' in Tab 1 to edit/save)."
+            f"[Inference Complete] {model_label}: {len(predicted_points)} transitions predicted."
         )
 
     def run_batch_folder_inference(self):
@@ -1588,7 +1992,9 @@ class EPGAnnotationSuite(QMainWindow):
             QMessageBox.warning(self, "No Trained Model", "Please train and select a model in 'models/' first.")
             return
 
-        target_dir = QFileDialog.getExistingDirectory(self, "Select Folder of EPG Recordings for Batch Prediction", self.data_dir)
+        target_dir = QFileDialog.getExistingDirectory(
+            self, "Select Folder of EPG Recordings for Batch Prediction", self.data_dir
+        )
         if not target_dir:
             return
 
@@ -1626,7 +2032,9 @@ class EPGAnnotationSuite(QMainWindow):
                 self.ai_log.append(f"[Batch Saved] {os.path.basename(out_ana)} ({len(pts)} transitions)")
                 count += 1
 
-            QMessageBox.information(self, "Batch Inference Complete", f"Generated {count} '_pred.ANA' files in:\n{target_dir}")
+            QMessageBox.information(
+                self, "Batch Inference Complete", f"Generated {count} '_pred.ANA' files in:\n{target_dir}"
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Batch Inference Error", str(exc))
 
@@ -1653,10 +2061,8 @@ class EPGAnnotationSuite(QMainWindow):
             self.load_specific_file(self.current_file_path)
 
     def _update_cursor_status_label(self):
-        target_name = "Static Click" if self.annotation_cursor_mode == "static" else "Hover"
         self.cursor_label.setText(
-            f"Static Click: {self.static_cursor_time_sec:.2f} s | Hover: {self.cursor_time_sec:.2f} s "
-            f"[Annotate At: {target_name}]"
+            f"Static: {self.static_cursor_time_sec:.2f} s | Hover: {self.cursor_time_sec:.2f} s"
         )
 
     def _refresh_plots_and_table(self):
@@ -1712,6 +2118,11 @@ class EPGAnnotationSuite(QMainWindow):
             self.view_region.setRegion([new_min, new_max])
             event.accept()
 
+    def _on_mouse_moved_throttled(self, evt):
+        if not evt:
+            return
+        self._on_mouse_moved(evt[0])
+
     def _on_mouse_moved(self, pos):
         if len(self.time_data) == 0:
             return
@@ -1719,9 +2130,11 @@ class EPGAnnotationSuite(QMainWindow):
             mouse_point = self.main_plot.plotItem.vb.mapSceneToView(pos)
             min_t = float(self.time_data[0])
             max_t = float(self.time_data[-1])
-            self.cursor_time_sec = float(np.clip(mouse_point.x(), min_t, max_t))
-            self.vline.setPos(self.cursor_time_sec)
-            self._update_cursor_status_label()
+            new_t = float(np.clip(mouse_point.x(), min_t, max_t))
+            if abs(new_t - self.cursor_time_sec) >= 0.005:
+                self.cursor_time_sec = new_t
+                self.vline.setPos(self.cursor_time_sec)
+                self._update_cursor_status_label()
 
     def _on_main_plot_clicked(self, event):
         if event.button() != Qt.MouseButton.LeftButton or len(self.time_data) == 0:
@@ -1748,8 +2161,6 @@ class EPGAnnotationSuite(QMainWindow):
         self.main_plot.blockSignals(True)
         self.main_plot.setXRange(rmin, rmax, padding=0)
         self.main_plot.blockSignals(False)
-        for flag in self.flag_items:
-            flag._sync_pixel_scale()
 
     def _sync_overview_from_main_plot(self, window, view_range):
         if len(self.time_data) == 0:
@@ -1770,14 +2181,12 @@ class EPGAnnotationSuite(QMainWindow):
 
         if self.stitch_all_hours and len(self.hourly_files) > 1:
             center_hr = int(np.clip(((rmin + rmax) * 0.5) // 3600.0, 0, len(self.hourly_files) - 1))
-            self.current_hour_idx = center_hr
-            self.prev_hour_btn.setEnabled(self.current_hour_idx > 0)
-            self.next_hour_btn.setEnabled(self.current_hour_idx + 1 < len(self.hourly_files))
-            ext_str = os.path.splitext(self.hourly_files[self.current_hour_idx])[1]
-            self.hour_status_label.setText(f"Hour {self.current_hour_idx + 1}/{len(self.hourly_files)} ({ext_str})")
-
-        for flag in self.flag_items:
-            flag._sync_pixel_scale()
+            if center_hr != self.current_hour_idx:
+                self.current_hour_idx = center_hr
+                self.prev_hour_btn.setEnabled(self.current_hour_idx > 0)
+                self.next_hour_btn.setEnabled(self.current_hour_idx + 1 < len(self.hourly_files))
+                ext_str = os.path.splitext(self.hourly_files[self.current_hour_idx])[1]
+                self.hour_status_label.setText(f"Hour {self.current_hour_idx + 1}/{len(self.hourly_files)} ({ext_str})")
 
     def add_annotation_at_active_cursor(self, code: int):
         if len(self.time_data) == 0:
@@ -1822,7 +2231,7 @@ class EPGAnnotationSuite(QMainWindow):
         marker_line.blockSignals(False)
         flag_item.setPos(clamped_t, self._get_manual_flag_y_pos())
 
-        self.cursor_label.setText(f"Dragging [{pt.label}] Marker -> {clamped_t:.2f} s ({pt.voltage:.2f} mV)")
+        self.cursor_label.setText(f"Dragging [{pt.label}] -> {clamped_t:.2f} s ({pt.voltage:.2f} mV)")
 
         pt_idx = self._pt_to_region_idx.get(id(pt), -1)
         if 0 <= pt_idx < len(self.region_items):
@@ -1849,7 +2258,6 @@ class EPGAnnotationSuite(QMainWindow):
             self.refresh_annotation_overlays()
 
     def _on_ana_table_cell_clicked(self, row: int, col: int):
-        """Clicking the Start (s) column (col == 2) immediately jumps the view to that annotation."""
         if col == 2:
             self._jump_to_annotation_row(row, col)
 
@@ -1864,7 +2272,6 @@ class EPGAnnotationSuite(QMainWindow):
             self.static_vline.label.setText(f"{self.static_cursor_time_sec:.2f} s")
             self._update_cursor_status_label()
 
-            # Preserve current zoom window width if reasonable, centering around t_center
             rmin, rmax = self.view_region.getRegion()
             curr_width = max(30.0, min(600.0, rmax - rmin))
             new_start = max(min_t, t_center - 0.25 * curr_width)
@@ -1873,149 +2280,167 @@ class EPGAnnotationSuite(QMainWindow):
             self.take_spectrogram_snapshot()
 
     def refresh_annotation_overlays(self):
-        for item in self.region_items:
-            self.main_plot.removeItem(item)
-        for line in self.marker_lines:
-            self.main_plot.removeItem(line)
-        for flag in self.flag_items:
-            self.main_plot.removeItem(flag)
+        self.main_plot.setUpdatesEnabled(False)
+        self.ana_table.setUpdatesEnabled(False)
+        self.ana_table.blockSignals(True)
+        try:
+            for item in self.region_items:
+                self.main_plot.removeItem(item)
+            for line in self.marker_lines:
+                self.main_plot.removeItem(line)
+            for flag in self.flag_items:
+                self.main_plot.removeItem(flag)
 
-        self.region_items.clear()
-        self.marker_lines.clear()
-        self.flag_items.clear()
-        self._pt_to_region_idx.clear()
+            self.region_items.clear()
+            self.marker_lines.clear()
+            self.flag_items.clear()
+            self._pt_to_region_idx.clear()
 
-        self.annotations.sort(key=lambda p: p.time_sec)
-        self.predicted_annotations.sort(key=lambda p: p.time_sec)
+            self.annotations.sort(key=lambda p: p.time_sec)
+            self.predicted_annotations.sort(key=lambda p: p.time_sec)
 
-        min_t = float(self.time_data[0]) if len(self.time_data) else 0.0
-        max_t = float(self.time_data[-1]) if len(self.time_data) else 28800.0
-        man_flag_y = self._get_manual_flag_y_pos()
-        pred_flag_y = self._get_pred_flag_y_pos()
+            min_t = float(self.time_data[0]) if len(self.time_data) else 0.0
+            max_t = float(self.time_data[-1]) if len(self.time_data) else 28800.0
+            man_flag_y = self._get_manual_flag_y_pos()
+            pred_flag_y = self._get_pred_flag_y_pos()
 
-        table_pts = self.predicted_annotations if self.ana_view_mode == "predicted" else self.annotations
-        show_pred_col = self.show_pred_col_chk.isChecked()
-        self.ana_table.setColumnHidden(4, not show_pred_col)
-        self.ana_table.setColumnHidden(5, not show_pred_col)
-        self.ana_table.setRowCount(len(table_pts))
+            table_pts = self.predicted_annotations if self.ana_view_mode == "predicted" else self.annotations
+            show_pred_col = self.show_pred_col_chk.isChecked()
+            self.ana_table.setColumnHidden(4, not show_pred_col)
+            self.ana_table.setColumnHidden(5, not show_pred_col)
+            self.ana_table.setRowCount(len(table_pts))
 
-        for i, pt in enumerate(table_pts):
-            next_t = table_pts[i + 1].time_sec if (i + 1) < len(table_pts) else max_t
-            dur = max(0.0, next_t - pt.time_sec)
-            lookup_code = 8 if pt.code == 3 else (12 if pt.code in END_CODES else pt.code)
-            spec = WAVEFORM_SPECS.get(lookup_code, {"name": str(pt.code), "color": "#FFFFFF"})
+            bold_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
+            black_qcolor = QColor("#000000")
+            start_qcolor = QColor("#4FC3F7")
 
-            self.ana_table.setItem(i, 0, QTableWidgetItem(str(pt.code)))
-            name_item = QTableWidgetItem(spec["name"])
-            name_item.setBackground(QColor(spec["color"]))
-            name_item.setForeground(QColor("#000000"))
-            self.ana_table.setItem(i, 1, name_item)
-
-            start_item = QTableWidgetItem(f"{pt.time_sec:.2f}")
-            start_item.setForeground(QColor("#4FC3F7"))
-            start_item.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-            start_item.setToolTip("Click to jump view to this timestamp")
-            self.ana_table.setItem(i, 2, start_item)
-
-            self.ana_table.setItem(i, 3, QTableWidgetItem(f"{dur:.2f}"))
-
-            if show_pred_col:
-                pred_name, pred_color, delta_s = self._lookup_state_at_time(
-                    self.predicted_annotations, pt.time_sec + 0.05
-                )
-                p_item = QTableWidgetItem(pred_name)
-                if pred_name != "--":
-                    p_item.setBackground(QColor(pred_color))
-                    p_item.setForeground(QColor("#000000"))
-                self.ana_table.setItem(i, 4, p_item)
-                d_str = f"Δ {delta_s:.2f}s" if self.predicted_annotations else "--"
-                self.ana_table.setItem(i, 5, QTableWidgetItem(d_str))
-
-        # 1. Draw Manual .ANA Overlays
-        if self.ana_view_mode in ("compare", "manual") and len(self.time_data) > 0:
-            for i, pt in enumerate(self.annotations):
-                next_t = self.annotations[i + 1].time_sec if (i + 1) < len(self.annotations) else max_t
+            for i, pt in enumerate(table_pts):
+                next_t = table_pts[i + 1].time_sec if (i + 1) < len(table_pts) else max_t
+                dur = max(0.0, next_t - pt.time_sec)
                 lookup_code = 8 if pt.code == 3 else (12 if pt.code in END_CODES else pt.code)
                 spec = WAVEFORM_SPECS.get(lookup_code, {"name": str(pt.code), "color": "#FFFFFF"})
 
-                if pt.code not in END_CODES and min_t <= pt.time_sec <= max_t:
-                    c = QColor(spec["color"])
-                    c.setAlpha(35)
-                    reg_end = min(max_t, max(pt.time_sec, next_t))
-                    span_vals = (0.50, 1.0) if (self.ana_view_mode == "compare" and self.predicted_annotations) else (0.0, 1.0)
-                    reg = pg.LinearRegionItem(
-                        [pt.time_sec, reg_end], brush=pg.mkBrush(c), movable=False, span=span_vals
+                self.ana_table.setItem(i, 0, QTableWidgetItem(str(pt.code)))
+                name_item = QTableWidgetItem(spec["name"])
+                name_item.setBackground(QColor(spec["color"]))
+                name_item.setForeground(black_qcolor)
+                self.ana_table.setItem(i, 1, name_item)
+
+                start_item = QTableWidgetItem(f"{pt.time_sec:.2f}")
+                start_item.setForeground(start_qcolor)
+                start_item.setFont(bold_font)
+                start_item.setToolTip("Click to jump view to this timestamp")
+                self.ana_table.setItem(i, 2, start_item)
+
+                self.ana_table.setItem(i, 3, QTableWidgetItem(f"{dur:.2f}"))
+
+                if show_pred_col:
+                    pred_name, pred_color, delta_s = self._lookup_state_at_time(
+                        self.predicted_annotations, pt.time_sec + 0.05
                     )
-                    reg.setZValue(-10)
-                    self.main_plot.addItem(reg)
-                    self._pt_to_region_idx[id(pt)] = len(self.region_items)
-                    self.region_items.append(reg)
+                    p_item = QTableWidgetItem(pred_name)
+                    if pred_name != "--":
+                        p_item.setBackground(QColor(pred_color))
+                        p_item.setForeground(black_qcolor)
+                    self.ana_table.setItem(i, 4, p_item)
+                    d_str = f"Δ {delta_s:.2f}s" if self.predicted_annotations else "--"
+                    self.ana_table.setItem(i, 5, QTableWidgetItem(d_str))
 
-                    line = pg.InfiniteLine(
-                        pos=pt.time_sec,
-                        angle=90,
-                        movable=True,
-                        bounds=[min_t, max_t],
-                        pen=pg.mkPen(spec["color"], width=1.8),
-                        hoverPen=pg.mkPen("#FFFFFF", width=2.5)
-                    )
-                    line.setZValue(20)
-                    self.main_plot.addItem(line)
+            # 1. Draw Manual .ANA Overlays
+            if self.ana_view_mode in ("compare", "manual") and len(self.time_data) > 0:
+                for i, pt in enumerate(self.annotations):
+                    next_t = self.annotations[i + 1].time_sec if (i + 1) < len(self.annotations) else max_t
+                    lookup_code = 8 if pt.code == 3 else (12 if pt.code in END_CODES else pt.code)
+                    spec = WAVEFORM_SPECS.get(lookup_code, {"name": str(pt.code), "color": "#FFFFFF"})
 
-                    flag = DraggableAnnotationFlag(pt, line, self, is_predicted=False)
-                    flag.setPos(pt.time_sec, man_flag_y)
-                    self.main_plot.addItem(flag)
-                    flag._sync_pixel_scale()
-
-                    line.sigDragged.connect(
-                        lambda ln=line, p=pt, fl=flag: self.on_annotation_marker_dragged(
-                            p, ln, fl, float(ln.value()), is_finish=False
+                    if pt.code not in END_CODES and min_t <= pt.time_sec <= max_t:
+                        c = QColor(spec["color"])
+                        c.setAlpha(35)
+                        reg_end = min(max_t, max(pt.time_sec, next_t))
+                        span_vals = (
+                            (0.50, 1.0)
+                            if (self.ana_view_mode == "compare" and self.predicted_annotations)
+                            else (0.0, 1.0)
                         )
-                    )
-                    line.sigPositionChangeFinished.connect(
-                        lambda ln=line, p=pt, fl=flag: self.on_annotation_marker_dragged(
-                            p, ln, fl, float(ln.value()), is_finish=True
+                        reg = pg.LinearRegionItem(
+                            [pt.time_sec, reg_end], brush=pg.mkBrush(c), movable=False, span=span_vals
                         )
+                        reg.setZValue(-10)
+                        self.main_plot.addItem(reg, ignoreBounds=True)
+                        self._pt_to_region_idx[id(pt)] = len(self.region_items)
+                        self.region_items.append(reg)
+
+                        line = pg.InfiniteLine(
+                            pos=pt.time_sec,
+                            angle=90,
+                            movable=True,
+                            bounds=[min_t, max_t],
+                            pen=pg.mkPen(spec["color"], width=2),
+                            hoverPen=pg.mkPen("#FFFFFF", width=2)
+                        )
+                        line.setZValue(20)
+                        self.main_plot.addItem(line, ignoreBounds=True)
+
+                        flag = DraggableAnnotationFlag(pt, line, self, is_predicted=False)
+                        flag.setPos(pt.time_sec, man_flag_y)
+                        self.main_plot.addItem(flag, ignoreBounds=True)
+
+                        line.sigDragged.connect(
+                            lambda ln=line, p=pt, fl=flag: self.on_annotation_marker_dragged(
+                                p, ln, fl, float(ln.value()), is_finish=False
+                            )
+                        )
+                        line.sigPositionChangeFinished.connect(
+                            lambda ln=line, p=pt, fl=flag: self.on_annotation_marker_dragged(
+                                p, ln, fl, float(ln.value()), is_finish=True
+                            )
+                        )
+
+                        self.marker_lines.append(line)
+                        self.flag_items.append(flag)
+
+            # 2. Draw Predicted .ANA Overlays
+            if self.ana_view_mode in ("compare", "predicted") and self.predicted_annotations and len(self.time_data) > 0:
+                for i, pt in enumerate(self.predicted_annotations):
+                    next_t = (
+                        self.predicted_annotations[i + 1].time_sec
+                        if (i + 1) < len(self.predicted_annotations)
+                        else max_t
                     )
+                    lookup_code = 8 if pt.code == 3 else (12 if pt.code in END_CODES else pt.code)
+                    spec = WAVEFORM_SPECS.get(lookup_code, {"name": str(pt.code), "color": "#FFFFFF"})
 
-                    self.marker_lines.append(line)
-                    self.flag_items.append(flag)
+                    if pt.code not in END_CODES and min_t <= pt.time_sec <= max_t:
+                        c = QColor(spec["color"])
+                        c.setAlpha(45)
+                        reg_end = min(max_t, max(pt.time_sec, next_t))
+                        span_vals = (0.0, 0.48) if self.ana_view_mode == "compare" else (0.0, 1.0)
+                        reg = pg.LinearRegionItem(
+                            [pt.time_sec, reg_end], brush=pg.mkBrush(c), movable=False, span=span_vals
+                        )
+                        reg.setZValue(-9)
+                        self.main_plot.addItem(reg, ignoreBounds=True)
+                        self.region_items.append(reg)
 
-        # 2. Draw Predicted .ANA Overlays
-        if self.ana_view_mode in ("compare", "predicted") and self.predicted_annotations and len(self.time_data) > 0:
-            for i, pt in enumerate(self.predicted_annotations):
-                next_t = self.predicted_annotations[i + 1].time_sec if (i + 1) < len(self.predicted_annotations) else max_t
-                lookup_code = 8 if pt.code == 3 else (12 if pt.code in END_CODES else pt.code)
-                spec = WAVEFORM_SPECS.get(lookup_code, {"name": str(pt.code), "color": "#FFFFFF"})
+                        line = pg.InfiniteLine(
+                            pos=pt.time_sec,
+                            angle=90,
+                            movable=False,
+                            pen=pg.mkPen(spec["color"], width=1, style=Qt.PenStyle.DashDotLine)
+                        )
+                        line.setZValue(18)
+                        self.main_plot.addItem(line, ignoreBounds=True)
 
-                if pt.code not in END_CODES and min_t <= pt.time_sec <= max_t:
-                    c = QColor(spec["color"])
-                    c.setAlpha(45)
-                    reg_end = min(max_t, max(pt.time_sec, next_t))
-                    span_vals = (0.0, 0.48) if self.ana_view_mode == "compare" else (0.0, 1.0)
-                    reg = pg.LinearRegionItem(
-                        [pt.time_sec, reg_end], brush=pg.mkBrush(c), movable=False, span=span_vals
-                    )
-                    reg.setZValue(-9)
-                    self.main_plot.addItem(reg)
-                    self.region_items.append(reg)
+                        flag = DraggableAnnotationFlag(pt, line, self, is_predicted=True)
+                        flag.setPos(pt.time_sec, pred_flag_y)
+                        self.main_plot.addItem(flag, ignoreBounds=True)
 
-                    line = pg.InfiniteLine(
-                        pos=pt.time_sec,
-                        angle=90,
-                        movable=False,
-                        pen=pg.mkPen(spec["color"], width=1.5, style=Qt.PenStyle.DashDotLine)
-                    )
-                    line.setZValue(18)
-                    self.main_plot.addItem(line)
-
-                    flag = DraggableAnnotationFlag(pt, line, self, is_predicted=True)
-                    flag.setPos(pt.time_sec, pred_flag_y)
-                    self.main_plot.addItem(flag)
-                    flag._sync_pixel_scale()
-
-                    self.marker_lines.append(line)
-                    self.flag_items.append(flag)
+                        self.marker_lines.append(line)
+                        self.flag_items.append(flag)
+        finally:
+            self.ana_table.blockSignals(False)
+            self.ana_table.setUpdatesEnabled(True)
+            self.main_plot.setUpdatesEnabled(True)
 
     def take_spectrogram_snapshot(self):
         if len(self.volt_data) == 0:
@@ -2069,7 +2494,7 @@ class EPGAnnotationSuite(QMainWindow):
         self.spec_plot.setXRange(t_start, t_end, padding=0)
         self.spec_plot.setYRange(0.0, float(f_sub[-1]), padding=0)
         self.spec_plot.setTitle(
-            f"Spectrogram Snapshot: {t_start:.2f} s to {t_end:.2f} s (Duration: {t_end - t_start:.2f} s)"
+            f"Spectrogram (0–25 Hz): {t_start:.2f} s – {t_end:.2f} s"
         )
 
     def load_specific_file(self, path: str):
@@ -2120,10 +2545,12 @@ class EPGAnnotationSuite(QMainWindow):
                     AnnotationPoint(12, float(self.time_data[-1]), 0.0)
                 ]
 
-            self.file_label.setText(
+            full_file_str = (
                 f"{os.path.basename(base_no_ext)} ({len(self.volt_data):,} samples, "
-                f"{self.time_data[0]:.0f}s–{self.time_data[-1]:.0f}s | {len(self.annotations)} .ANA markers)"
+                f"{self.time_data[0]:.0f}s–{self.time_data[-1]:.0f}s | {len(self.annotations)} markers)"
             )
+            self.file_label.setText(full_file_str)
+            self.file_label.setToolTip(full_file_str)
 
             self._refresh_plots_and_table()
         except Exception as exc:
@@ -2168,9 +2595,9 @@ class EPGAnnotationSuite(QMainWindow):
                 return
             self.annotations = pts
             self.refresh_annotation_overlays()
-            self.file_label.setText(
-                f"Loaded .ANA: {os.path.basename(path)} ({len(pts)} transitions up to {pts[-1].time_sec:.1f}s)"
-            )
+            ana_str = f"Loaded .ANA: {os.path.basename(path)} ({len(pts)} transitions)"
+            self.file_label.setText(ana_str)
+            self.file_label.setToolTip(ana_str)
 
     def save_ana_dialog(self):
         default_name = (
@@ -2188,6 +2615,9 @@ class EPGAnnotationSuite(QMainWindow):
 
 
 def main():
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     win = EPGAnnotationSuite()
