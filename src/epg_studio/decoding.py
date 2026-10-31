@@ -161,11 +161,13 @@ def _core_py(emis, m, log_stay, log_exit, logA, log_start):
     return L, E, src, stay, cs
 
 
-try:  # optional JIT: ~100x faster decoding
+try:  # optional JIT: ~25x faster decoding
     from numba import njit as _njit
     _core = _njit(cache=True)(_core_py)
 except Exception:  # pragma: no cover - numba not installed
     _core = None
+
+FAST_DECODER = _core is not None
 
 
 def _core_fallback(emis, m, log_stay, log_exit, logA, log_start):

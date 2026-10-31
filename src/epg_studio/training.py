@@ -36,7 +36,8 @@ class SegTrainConfig:
     rare_sampling: float = 0.5         # fraction of crops centred on a randomly chosen class
     val_fraction: float = 0.2
     split_mode: str = "recording"      # "recording" or "block"
-    val_hours_per_epoch: float = 6.0
+    val_hours_per_epoch: float = 12.0  # sampled evenly across all validation recordings
+    calibrate_full: bool = False       # calibrate on all validation data (slower) instead of the per-epoch sample
     patience: int = 10
     seed: int = 42
     augment: bool = True
@@ -162,45 +163,80 @@ def load_segmenter_checkpoint(path: str, device: str = "cpu"):
     return model, stats, dec, payload
 
 
-def _validate(model, units: List[_Unit], stats: DecoderStats, decoders: Sequence[DecoderConfig], device,
-              max_frames: Optional[int] = None, should_stop=None,
-              report: Optional[Callable[[str, float], None]] = None) -> Tuple[List[dict], float]:
-    """Decode validation units with each decoder config.
+def validation_view(units: List[_Unit], max_hours: Optional[float], min_block_sec: float = 1800.0,
+                    max_blocks: int = 4) -> List[_Unit]:
+    """A representative subset of the validation data, at most ``max_hours`` long.
 
-    Returns one metric dict per decoder and the mean frame-level validation loss
-    (negative log-likelihood of the annotated class, before decoding)."""
-    preds = [[] for _ in decoders]
-    tgts = []
+    Each recording contributes an equal share, taken as up to ``max_blocks``
+    evenly spaced blocks (each at least ``min_block_sec`` long) so the sample
+    covers whole recordings rather than only their starts. ``None``/0 = all."""
+    total = sum(len(u.frames) for u in units)
+    if not max_hours or total * FRAME_SEC <= max_hours * 3600:
+        return list(units)
+    share = int(max_hours * 3600 / FRAME_SEC / max(1, len(units)))
+    min_block = int(min_block_sec / FRAME_SEC)
+    out: List[_Unit] = []
+    for u in units:
+        T = len(u.frames)
+        if T <= share:
+            out.append(u)
+            continue
+        n_blocks = int(np.clip(share // max(1, min_block), 1, max_blocks))
+        blen = share // n_blocks
+        starts = np.linspace(0, T - blen, n_blocks).astype(int)
+        for b, s0 in enumerate(starts):
+            out.append(_Unit(f"{u.name} #{b + 1}", u.signal[s0 * FRAME_HOP:(s0 + blen) * FRAME_HOP],
+                             u.frames[s0:s0 + blen], u.uid))
+    return out
+
+
+def _posteriors(model, units: List[_Unit], device, should_stop=None,
+                report: Optional[Callable[[str, float], None]] = None):
+    """Network log posteriors per unit, the matching frame targets, and the mean
+    frame-level validation loss (NLL of the annotated class, before decoding)."""
+    lps, tgts = [], []
     nll_sum, nll_n = 0.0, 0
-    n_steps = max(1, len(units) * (1 + len(decoders)))
-    done = 0
     for ui, u in enumerate(units):
         if should_stop and should_stop():
             raise InterruptedError("Validation cancelled")
-        sig, fr = u.signal, u.frames
-        if max_frames is not None and len(fr) > max_frames:
-            sig, fr = sig[: max_frames * FRAME_HOP], fr[:max_frames]
         if report:
-            report(f"recording {ui + 1}/{len(units)}: predicting", done / n_steps)
-        lp = (predict_log_posteriors(model, sig, device=device, should_stop=should_stop, normalize=False)
-              if len(fr) else np.zeros((0, NUM_CLASSES)))
-        done += 1
-        tgt = fr[: len(lp)]
-        tgts.append(tgt)
+            report(f"{ui + 1}/{len(units)}", ui / max(1, len(units)))
+        lp = (predict_log_posteriors(model, u.signal, device=device, should_stop=should_stop, normalize=False)
+              if len(u.frames) else np.zeros((0, NUM_CLASSES), dtype=np.float32))
+        tgt = u.frames[: len(lp)]
         ok = tgt >= 0
         if ok.any():
             nll_sum += float(-lp[np.flatnonzero(ok), tgt[ok]].sum())
             nll_n += int(ok.sum())
-        for j, d in enumerate(decoders):
-            if should_stop and should_stop():
-                raise InterruptedError("Validation cancelled")
-            if report and len(decoders) > 1:
-                report(f"recording {ui + 1}/{len(units)}: decoder setting {j + 1}/{len(decoders)}", done / n_steps)
-            preds[j].append(viterbi(lp, stats, d))
-            done += 1
+        lps.append(lp)
+        tgts.append(tgt)
+    return lps, tgts, nll_sum / max(1, nll_n)
+
+
+def _decode_and_score(lps, tgts, stats: DecoderStats, decoders: Sequence[DecoderConfig], should_stop=None,
+                      report: Optional[Callable[[str, float], None]] = None) -> List[dict]:
     t = np.concatenate(tgts) if tgts else np.zeros(0, dtype=np.int64)
-    metrics = [evaluate(np.concatenate(p) if p else np.zeros(0, dtype=np.int64), t, fs=1.0 / FRAME_SEC) for p in preds]
-    return metrics, nll_sum / max(1, nll_n)
+    out = []
+    for j, d in enumerate(decoders):
+        if should_stop and should_stop():
+            raise InterruptedError("Validation cancelled")
+        if report and len(decoders) > 1:
+            report(f"setting {j + 1}/{len(decoders)}", j / len(decoders))
+        p = [viterbi(lp, stats, d) for lp in lps]
+        out.append(evaluate(np.concatenate(p) if p else np.zeros(0, dtype=np.int64), t, fs=1.0 / FRAME_SEC))
+    return out
+
+
+def _validate(model, units: List[_Unit], stats: DecoderStats, decoders: Sequence[DecoderConfig], device,
+              max_frames: Optional[int] = None, should_stop=None,
+              report: Optional[Callable[[str, float], None]] = None) -> Tuple[List[dict], float]:
+    """Network + decoding on ``units`` with each decoder config; returns one
+    metric dict per decoder and the mean frame-level validation loss."""
+    if max_frames is not None:
+        units = [_Unit(u.name, u.signal[: max_frames * FRAME_HOP], u.frames[:max_frames], u.uid) for u in units]
+    rp = (lambda m, f: report(f"recording {m}", f)) if report else None
+    lps, tgts, nll = _posteriors(model, units, device, should_stop, rp)
+    return _decode_and_score(lps, tgts, stats, decoders, should_stop, report), nll
 
 
 def score_of(m: dict) -> float:
@@ -324,6 +360,9 @@ def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_di
         json.dump(config, f, indent=2)
     say(f"{len(train_units)} training / {len(val_units)} validation units, {train_hours:.1f} h of training data, "
         f"{steps} steps/epoch, {n_params / 1e3:.0f}k parameters, device={device}")
+    _vv = validation_view(val_units, cfg.val_hours_per_epoch)
+    say(f"Validation each epoch on {sum(len(u.frames) for u in _vv) * FRAME_SEC / 3600:.1f} h sampled from "
+        f"{len(val_units)} validation unit(s)")
 
     log_path = os.path.join(run_dir, "training_log.csv")
     if not (resume and os.path.isfile(log_path)):
@@ -337,7 +376,9 @@ def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_di
     history = list(ts.get("history", []))
     start_epoch = int(resume["epoch"]) + 1 if resume else 1
     best_path = os.path.join(run_dir, "best_model.pt")
-    val_frames = int(cfg.val_hours_per_epoch * 3600 / FRAME_SEC / max(1, len(val_units)))
+    val_view = validation_view(val_units, cfg.val_hours_per_epoch)
+    val_view_h = sum(len(u.frames) for u in val_view) * FRAME_SEC / 3600
+    best_post = None            # network output of the best epoch on val_view, reused for calibration
     decoder = DecoderConfig(prior_weight=0.5)
     t_start = time.perf_counter()
     batch_every = max(1, steps // 25)
@@ -387,7 +428,9 @@ def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_di
             if progress:
                 progress(f"Epoch {epoch}/{cfg.epochs}  validating {msg}", epoch / cfg.epochs)
         try:
-            ms, val_loss = _validate(model, val_units, stats, [decoder], device, val_frames, should_stop, vreport)
+            lps, tgts, val_loss = _posteriors(model, val_view, device, should_stop,
+                                              lambda m, f: vreport(f"recording {m}", f))
+            ms = _decode_and_score(lps, tgts, stats, [decoder], should_stop)
         except InterruptedError:
             break
         m = ms[0]
@@ -395,6 +438,7 @@ def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_di
         is_best = sc > best_score + 1e-4
         if is_best:
             best_score, best_epoch, stale = sc, epoch, 0
+            best_post = (lps, tgts)
             save_segmenter_checkpoint(best_path, model, stats, decoder, config,
                                       {"epoch": epoch, "val_metrics": _jsonable(m)})
         else:
@@ -430,10 +474,24 @@ def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_di
 
         def creport(msg, frac):
             if progress:
-                progress(f"Calibrating decoder on validation data: {msg}", frac)
-        say("Training finished; calibrating the decoder on the validation recordings…")
+                progress(f"Calibrating decoder: {msg}", frac)
+        from .decoding import FAST_DECODER
+        speed = "" if FAST_DECODER else " Install numba for ~25x faster decoding."
+        t_cal = time.perf_counter()
         try:
-            results, _ = _validate(model, val_units, stats, grid, device, None, should_stop, creport)
+            if cfg.calibrate_full:
+                full_h = sum(len(u.frames) for u in val_units) * FRAME_SEC / 3600
+                say(f"Calibrating the decoder on all validation data ({full_h:.1f} h, {len(grid)} settings).{speed}")
+                results, _ = _validate(model, val_units, stats, grid, device, None, should_stop, creport)
+            else:
+                if best_post is None:     # e.g. resumed after the best epoch: recompute on the sample
+                    lps, tgts, _ = _posteriors(model, val_view, device, should_stop,
+                                               lambda m, f: creport(f"network {m}", f))
+                    best_post = (lps, tgts)
+                say(f"Calibrating the decoder on the {val_view_h:.1f} h validation sample "
+                    f"({len(grid)} settings).{speed}")
+                results = _decode_and_score(best_post[0], best_post[1], stats, grid, should_stop, creport)
+            say(f"Calibration took {time.perf_counter() - t_cal:.1f} s")
         except InterruptedError:
             results = None
     if cfg.calibrate_decoder and results is not None and not (should_stop and should_stop()):

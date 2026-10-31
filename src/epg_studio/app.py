@@ -129,6 +129,10 @@ class EPGStudio(QMainWindow):
         self.refresh_models()
         self._refresh_start_options()
         self._update_enabled()
+        from .decoding import FAST_DECODER
+        if not FAST_DECODER:
+            self.log("Note: numba is not installed, so decoding runs about 25x slower. "
+                     "Install it with `uv add numba` (or `pip install numba`).")
 
     # ------------------------------------------------------------------ layout
     def _build_central(self):
@@ -320,6 +324,8 @@ class EPGStudio(QMainWindow):
                             triggered=lambda: self.save_ana(ask=True)))
         m.addAction(QAction("Save predictions (_pred.ANA)…", self, triggered=self.save_pred_ana))
         m.addSeparator()
+        m.addAction(QAction("New empty manual annotation…", self, triggered=lambda: self.clear_manual(detach=True)))
+        m.addSeparator()
         m.addAction(QAction("Quit", self, shortcut=QKeySequence.StandardKey.Quit, triggered=self.close))
 
         e = mb.addMenu("&Edit")
@@ -335,7 +341,7 @@ class EPGStudio(QMainWindow):
         e.addAction(QAction("Copy predictions in visible window to manual", self, shortcut=QKeySequence("Ctrl+Shift+V"),
                             triggered=lambda: self.copy_predictions_to_manual(True)))
         e.addAction(QAction("Clear predicted track", self, triggered=self.clear_predictions))
-        e.addAction(QAction("Clear manual track…", self, triggered=self.clear_manual))
+        e.addAction(QAction("Clear manual annotation…", self, triggered=self.clear_manual))
         e.addSeparator()
         e.addAction(QAction("Check annotation rules", self, triggered=self.show_rule_report))
 
@@ -562,7 +568,7 @@ class EPGStudio(QMainWindow):
         f.addRow("", r)
         f.addRow("", self.data_recursive)
         self.data_summary = _muted("")
-        self.data_details_btn = QPushButton("Show matched files…")
+        self.data_details_btn = QPushButton("Show matched files / export…")
         self.data_details_btn.setFlat(True)
         self.data_details_btn.setStyleSheet(f"text-align: left; color: {theme.ACCENT}; border: none; padding: 0;")
         self.data_details_btn.clicked.connect(self.show_dataset_details)
@@ -668,6 +674,12 @@ class EPGStudio(QMainWindow):
         r4 = QHBoxLayout(); r4.addWidget(self.seg_width); r4.addWidget(QLabel("Rare-class crops")); r4.addWidget(self.seg_rare)
         f.addRow("Width", r4)
         f.addRow("Seed", self.seg_seed)
+        self.seg_cal_full = QCheckBox("Calibrate decoder on all validation data")
+        self.seg_cal_full.setToolTip("By default the decoder is calibrated on the same validation sample used each "
+                                     "epoch (up to 12 h, spread across all validation recordings), reusing the "
+                                     "network output of the best epoch, which makes it nearly instant. Tick this to "
+                                     "re-run the network on every validation recording instead (slower).")
+        f.addRow("", self.seg_cal_full)
         return w
 
     def _disco_options(self) -> QWidget:
@@ -1344,8 +1356,15 @@ class EPGStudio(QMainWindow):
         self._update_cursor_status()
         self._update_enabled()
 
+    def _snapshot(self):
+        return ([p.copy() for p in self.manual], self.ana_path)
+
+    def _restore(self, snap):
+        pts, path = snap if isinstance(snap, tuple) else (snap, self.ana_path)
+        self.manual, self.ana_path = pts, path
+
     def _push_undo(self):
-        self.undo_stack.append([p.copy() for p in self.manual])
+        self.undo_stack.append(self._snapshot())
         if len(self.undo_stack) > UNDO_LIMIT:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
@@ -1354,16 +1373,16 @@ class EPGStudio(QMainWindow):
     def undo(self):
         if not self.undo_stack:
             return
-        self.redo_stack.append([p.copy() for p in self.manual])
-        self.manual = self.undo_stack.pop()
+        self.redo_stack.append(self._snapshot())
+        self._restore(self.undo_stack.pop())
         self._set_dirty(True)
         self.refresh_tracks()
 
     def redo(self):
         if not self.redo_stack:
             return
-        self.undo_stack.append([p.copy() for p in self.manual])
-        self.manual = self.redo_stack.pop()
+        self.undo_stack.append(self._snapshot())
+        self._restore(self.redo_stack.pop())
         self._set_dirty(True)
         self.refresh_tracks()
 
@@ -1626,13 +1645,36 @@ class EPGStudio(QMainWindow):
         self.pred, self.pred_label, self.pred_path, self.pred_dirty = [], "", "", False
         self.refresh_tracks()
 
-    def clear_manual(self):
-        if QMessageBox.question(self, "Clear manual track", "Remove all manual markers? (Ctrl+Z undoes this)") != QMessageBox.StandardButton.Yes:
+    def clear_manual(self, detach: bool = False):
+        """Remove every manual marker (undoable). ``detach`` also forgets the
+        .ANA file it came from, so the next save asks for a file name instead of
+        overwriting the original."""
+        n = sum(1 for p in self.manual if not p.is_end)
+        if not self.has_signal() or (n <= 1 and not detach):
+            return
+        where = f" from {os.path.basename(self.ana_path)}" if self.ana_path else ""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("New empty annotation" if detach else "Clear manual annotation")
+        box.setText(f"Remove all {n} manual markers{where}?")
+        info = "The file on disk is not changed until you save. Ctrl+Z restores the markers."
+        if detach:
+            info += "\nThe annotation will no longer be linked to that file; saving will ask for a new name."
+        box.setInformativeText(info)
+        b_ok = box.addButton("Clear markers", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is not b_ok:
             return
         self._push_undo()
         self.manual = [AnnotationPoint(1, round(self.t0, 2), float(self.v[0]) if self.has_signal() else 0.0)]
+        if detach:
+            self.ana_path = ""
         self._set_dirty(True)
+        self.ann_tabs.setCurrentIndex(0)
         self.refresh_tracks()
+        self.statusBar().showMessage(f"Cleared {n} manual markers (Ctrl+Z to undo)", 6000)
 
     def show_rule_report(self):
         viols = check_rules(self.manual)
@@ -1819,22 +1861,9 @@ class EPGStudio(QMainWindow):
         self.data_details_btn.setVisible(bool(rep.recordings or issues))
 
     def show_dataset_details(self):
+        from .dataset_dialog import DatasetReportDialog
         rep = getattr(self, "_last_scan", None) or self._scan_training_data()
-        lines = ["MATCHED"]
-        for r in rep.recordings:
-            hours = f"{len(r.signal_paths)} file{'s' if len(r.signal_paths) != 1 else ''}"
-            lines.append(f"  {r.name}  ({hours})\n      {os.path.dirname(r.signal_paths[0])}\n      -> {r.ana_path}")
-        if rep.unmatched_signals:
-            lines += ["", "RECORDINGS WITHOUT AN .ANA (skipped)"] + [f"  {p}" for p in rep.unmatched_signals]
-        if rep.unmatched_anas:
-            lines += ["", ".ANA FILES WITHOUT A RECORDING"] + [f"  {p}" for p in rep.unmatched_anas]
-        box = QMessageBox(self)
-        box.setWindowTitle("Training data")
-        box.setText(f"{len(rep.recordings)} recordings matched with annotations across {rep.folders_scanned} folders searched.")
-        box.setInformativeText("Annotations are matched by file name, ignoring a trailing underscore "
-                               "(Stylet+ sometimes saves rec_.ANA for rec.D01).")
-        box.setDetailedText("\n".join(lines))
-        box.exec()
+        DatasetReportDialog(self, rep, self.train_folders(), self.data_recursive.isChecked(), self.fs).exec()
 
     # ---- start mode (scratch / fine-tune / resume)
     def _refresh_start_options(self):
@@ -1958,7 +1987,8 @@ class EPGStudio(QMainWindow):
                                  crop_sec=self.seg_crop.value() * 60, lr=self.seg_lr.value(),
                                  split_mode=self.seg_split.currentData(), val_fraction=self.seg_val.value(),
                                  patience=self.seg_patience.value(), rare_sampling=self.seg_rare.value(),
-                                 seed=self.seg_seed.value(), model=asdict(SegmenterConfig(width=self.seg_width.currentData())))
+                                 seed=self.seg_seed.value(), model=asdict(SegmenterConfig(width=self.seg_width.currentData())),
+                                 calibrate_full=self.seg_cal_full.isChecked())
 
             def job(task: TaskWorker):
                 return train_segmenter(recs, cfg, out_dir, name, progress=task.report, should_stop=task.stopped,
