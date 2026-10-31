@@ -16,7 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .decoding import DecoderConfig, DecoderStats, estimate_stats, frame_labels_from_dense, viterbi
-from .epg_io import CLASS_NAMES, NUM_CLASSES, Recording, points_to_dense, runs
+from .epg_io import CLASS_NAMES, NUM_CLASSES, Recording, label_map, points_to_dense, runs
 from .metrics import evaluate
 from .segmenter import (FRAME_HOP, FRAME_SEC, SegmenterConfig, build_segmenter, normalize_recording,
                         predict_log_posteriors)
@@ -49,6 +49,7 @@ class _Unit:
     name: str
     signal: np.ndarray        # normalised, 100 Hz
     frames: np.ndarray        # frame labels (4 Hz)
+    uid: str = ""
 
 
 def _load_units(recordings: Sequence[Recording], progress: Optional[ProgressFn]) -> List[Tuple[str, np.ndarray, np.ndarray]]:
@@ -63,7 +64,7 @@ def _load_units(recordings: Sequence[Recording], progress: Optional[ProgressFn])
             continue
         vn, _, _ = normalize_recording(v)
         n = (len(vn) // FRAME_HOP) * FRAME_HOP
-        out.append((rec.name, vn[:n], frame_labels_from_dense(dense[:n], FRAME_HOP)))
+        out.append((rec.name, vn[:n], frame_labels_from_dense(dense[:n], FRAME_HOP), rec.uid))
         if progress:
             progress(f"Loading {rec.name}", (i + 1) / max(1, len(recordings)))
     return out
@@ -75,21 +76,21 @@ def split_units(data, cfg: SegTrainConfig) -> Tuple[List[_Unit], List[_Unit]]:
     if cfg.split_mode == "recording" and len(data) >= 4:
         n_val = max(1, int(round(len(data) * cfg.val_fraction)))
         val_idx = set(rng.permutation(len(data))[:n_val].tolist())
-        for i, (name, v, f) in enumerate(data):
-            (val if i in val_idx else train).append(_Unit(name, v, f))
+        for i, (name, v, f, uid) in enumerate(data):
+            (val if i in val_idx else train).append(_Unit(name, v, f, uid))
         return train, val
     guard = int(60 / FRAME_SEC)
-    for i, (name, v, f) in enumerate(data):
+    for i, (name, v, f, uid) in enumerate(data):
         T = len(f)
         vlen = int(T * cfg.val_fraction)
         pos = (i % 4) / 4.0
         v0 = int((T - vlen) * pos)
         v1 = v0 + vlen
-        val.append(_Unit(f"{name} [val]", v[v0 * FRAME_HOP: v1 * FRAME_HOP], f[v0:v1]))
+        val.append(_Unit(f"{name} [val]", v[v0 * FRAME_HOP: v1 * FRAME_HOP], f[v0:v1], uid))
         if v0 - guard > 0:
-            train.append(_Unit(f"{name} [a]", v[: (v0 - guard) * FRAME_HOP], f[: v0 - guard]))
+            train.append(_Unit(f"{name} [a]", v[: (v0 - guard) * FRAME_HOP], f[: v0 - guard], uid))
         if T - (v1 + guard) > 0:
-            train.append(_Unit(f"{name} [b]", v[(v1 + guard) * FRAME_HOP:], f[v1 + guard:]))
+            train.append(_Unit(f"{name} [b]", v[(v1 + guard) * FRAME_HOP:], f[v1 + guard:], uid))
     return train, val
 
 
@@ -162,34 +163,94 @@ def load_segmenter_checkpoint(path: str, device: str = "cpu"):
 
 
 def _validate(model, units: List[_Unit], stats: DecoderStats, decoders: Sequence[DecoderConfig], device,
-              max_frames: Optional[int] = None, should_stop=None):
-    """Decode validation units with each decoder config; returns list of metric dicts."""
+              max_frames: Optional[int] = None, should_stop=None,
+              report: Optional[Callable[[str, float], None]] = None) -> Tuple[List[dict], float]:
+    """Decode validation units with each decoder config.
+
+    Returns one metric dict per decoder and the mean frame-level validation loss
+    (negative log-likelihood of the annotated class, before decoding)."""
     preds = [[] for _ in decoders]
     tgts = []
-    for u in units:
+    nll_sum, nll_n = 0.0, 0
+    n_steps = max(1, len(units) * (1 + len(decoders)))
+    done = 0
+    for ui, u in enumerate(units):
+        if should_stop and should_stop():
+            raise InterruptedError("Validation cancelled")
         sig, fr = u.signal, u.frames
         if max_frames is not None and len(fr) > max_frames:
             sig, fr = sig[: max_frames * FRAME_HOP], fr[:max_frames]
+        if report:
+            report(f"recording {ui + 1}/{len(units)}: predicting", done / n_steps)
         lp = (predict_log_posteriors(model, sig, device=device, should_stop=should_stop, normalize=False)
               if len(fr) else np.zeros((0, NUM_CLASSES)))
-        tgts.append(fr[: len(lp)])
+        done += 1
+        tgt = fr[: len(lp)]
+        tgts.append(tgt)
+        ok = tgt >= 0
+        if ok.any():
+            nll_sum += float(-lp[np.flatnonzero(ok), tgt[ok]].sum())
+            nll_n += int(ok.sum())
         for j, d in enumerate(decoders):
+            if should_stop and should_stop():
+                raise InterruptedError("Validation cancelled")
+            if report and len(decoders) > 1:
+                report(f"recording {ui + 1}/{len(units)}: decoder setting {j + 1}/{len(decoders)}", done / n_steps)
             preds[j].append(viterbi(lp, stats, d))
+            done += 1
     t = np.concatenate(tgts) if tgts else np.zeros(0, dtype=np.int64)
-    return [evaluate(np.concatenate(p) if p else np.zeros(0, dtype=np.int64), t, fs=1.0 / FRAME_SEC) for p in preds]
+    metrics = [evaluate(np.concatenate(p) if p else np.zeros(0, dtype=np.int64), t, fs=1.0 / FRAME_SEC) for p in preds]
+    return metrics, nll_sum / max(1, nll_n)
 
 
 def score_of(m: dict) -> float:
     return 0.5 * m["overlap_rate"] + 0.5 * m["macro_f1"]
 
 
+def lr_factor(step: int, total: int, warmup_frac: float = 0.1) -> float:
+    """Linear warm-up then cosine decay (similar to one-cycle, but defined per
+    step so a resumed run can be given more epochs)."""
+    warm = max(1, int(total * warmup_frac))
+    if step < warm:
+        return 0.04 + 0.96 * step / warm
+    prog = min(1.0, (step - warm) / max(1, total - warm))
+    return 0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * prog))
+
+
+def read_run_config(run_dir: str) -> dict:
+    with open(os.path.join(run_dir, "training_config.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
 def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_dir: str, run_name: str = "segmenter",
                     progress: Optional[ProgressFn] = None, should_stop: Optional[Callable[[], bool]] = None,
                     on_epoch: Optional[Callable[[dict], None]] = None, log: Optional[Callable[[str], None]] = None,
-                    device: Optional[str] = None) -> Tuple[str, dict]:
+                    device: Optional[str] = None,
+                    on_batch: Optional[Callable[[float, float], None]] = None,
+                    init_from: Optional[str] = None, resume_from: Optional[str] = None,
+                    meta: Optional[dict] = None) -> Tuple[str, dict]:
+    """Train the context segmenter.
+
+    * ``init_from``: start a new run from the weights of an existing checkpoint
+      (fine-tuning; architecture comes from that checkpoint).
+    * ``resume_from``: a run folder (or its ``last_model.pt``) to continue in place,
+      with its optimiser state, epoch count and data split. Only ``cfg.epochs`` is
+      taken from ``cfg``; everything else comes from the original run.
+    ``on_batch(epoch_fraction, loss)`` is called about 25 times per epoch for live loss plots."""
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     say = log or (lambda s: None)
-    torch.manual_seed(cfg.seed)
+
+    resume = None
+    if resume_from:
+        ckpt = resume_from if resume_from.endswith(".pt") else os.path.join(resume_from, "last_model.pt")
+        resume = torch.load(ckpt, map_location=device, weights_only=False)
+        if "optimizer_state_dict" not in resume:
+            raise ValueError("This run was saved before resuming was supported. Use 'Fine-tune from a checkpoint' instead.")
+        prev = resume["config"]
+        new_epochs = max(cfg.epochs, int(resume.get("epoch", 0)) + 1)
+        cfg = SegTrainConfig(**{k: v for k, v in prev["train"].items() if k in SegTrainConfig.__dataclass_fields__})
+        cfg.epochs = new_epochs
+    torch.manual_seed(cfg.seed + (int(resume["epoch"]) if resume else 0))
     np.random.seed(cfg.seed)
 
     data = _load_units(recordings, progress)
@@ -198,47 +259,94 @@ def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_di
     train_units, val_units = split_units(data, cfg)
     if not train_units or not val_units:
         raise ValueError("Not enough data to form training and validation sets.")
+    if resume:
+        prev = resume["config"]
+        if [u.name for u in val_units] != prev.get("val_units") or [u.name for u in train_units] != prev.get("train_units"):
+            say("Warning: the recordings differ from the original run, so the train/validation split changed.")
 
-    stats = estimate_stats([u.frames for u in train_units], FRAME_SEC)
+    if resume:
+        stats = DecoderStats.from_dict(resume["decoder_stats"])
+    else:
+        stats = estimate_stats([u.frames for u in train_units], FRAME_SEC)
     crop_frames = int(cfg.crop_sec / FRAME_SEC)
     crop_frames -= crop_frames % 8
-    sampler = CropSampler(train_units, crop_frames, cfg.rare_sampling, cfg.seed)
+    sampler = CropSampler(train_units, crop_frames, cfg.rare_sampling,
+                          cfg.seed + (int(resume["epoch"]) * 7919 if resume else 0))
     train_hours = sum(len(u.frames) for u in train_units) * FRAME_SEC / 3600
     steps = cfg.steps_per_epoch or int(np.clip(train_hours * 3600 / cfg.crop_sec / cfg.batch_size, 20, 300))
 
-    model = build_segmenter(cfg.model).to(device)
+    init_payload = None
+    if resume:
+        model = build_segmenter(resume.get("model_hparams")).to(device)
+        model.load_state_dict(resume["model_state_dict"])
+    elif init_from:
+        init_payload = torch.load(init_from, map_location=device, weights_only=False)
+        if not isinstance(init_payload, dict) or init_payload.get("kind") != "segmenter":
+            raise ValueError("Fine-tuning needs a context-segmenter checkpoint.")
+        model = build_segmenter(init_payload.get("model_hparams")).to(device)
+        model.load_state_dict(init_payload["model_state_dict"])
+        cfg.model = dict(init_payload.get("model_hparams", cfg.model))
+    else:
+        model = build_segmenter(cfg.model).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    if resume:
+        opt.load_state_dict(resume["optimizer_state_dict"])
     total_steps = steps * cfg.epochs
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=cfg.lr, total_steps=total_steps, pct_start=0.1)
-    rng = np.random.default_rng(cfg.seed + 1)
+    global_step = int(resume.get("global_step", 0)) if resume else 0
+    rng = np.random.default_rng(cfg.seed + 1 + global_step)
 
-    stamp = datetime.now().strftime("%y%m%d_%H%M%S")
-    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in run_name) or "segmenter"
-    run_dir = os.path.join(out_dir, f"{stamp}.segmenter.{safe}.n={len(data)}")
-    os.makedirs(run_dir, exist_ok=True)
-    config = {"run_name": run_name, "created": stamp, "architecture": "segmenter", "train": asdict(cfg),
-              "train_units": [u.name for u in train_units], "val_units": [u.name for u in val_units],
-              "recordings": [r.name for r in recordings], "n_params": n_params, "device": device,
-              "data_dir": os.path.dirname(recordings[0].signal_paths[0]) if recordings else ""}
+    if resume:
+        run_dir = os.path.dirname(ckpt)
+        config = dict(resume["config"])
+        config["train"] = asdict(cfg)
+        config.setdefault("resumed", []).append({"at_epoch": int(resume["epoch"]),
+                                                 "time": datetime.now().strftime("%y%m%d_%H%M%S"),
+                                                 "epochs": cfg.epochs})
+        say(f"Resuming {os.path.basename(run_dir)} at epoch {int(resume['epoch']) + 1} of {cfg.epochs}")
+    else:
+        stamp = datetime.now().strftime("%y%m%d_%H%M%S")
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in run_name) or "segmenter"
+        run_dir = os.path.join(out_dir, f"{stamp}.segmenter.{safe}.n={len(data)}")
+        os.makedirs(run_dir, exist_ok=True)
+        config = {"run_name": run_name, "created": stamp, "architecture": "segmenter", "train": asdict(cfg),
+                  "train_units": [u.name for u in train_units], "val_units": [u.name for u in val_units],
+                  "val_ids": sorted({u.uid for u in val_units}),
+                  "recordings": [r.name for r in recordings],
+                  "recording_files": [r.to_dict() for r in recordings],
+                  "label_map": {str(k): v for k, v in label_map().items()},
+                  "initialized_from": init_from, "n_params": n_params, "device": device,
+                  "data_dir": os.path.dirname(recordings[0].signal_paths[0]) if recordings else ""}
+        config.update(meta or {})
+        if init_from:
+            say(f"Fine-tuning from {os.path.basename(os.path.dirname(init_from))}")
     with open(os.path.join(run_dir, "training_config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
     say(f"{len(train_units)} training / {len(val_units)} validation units, {train_hours:.1f} h of training data, "
         f"{steps} steps/epoch, {n_params / 1e3:.0f}k parameters, device={device}")
 
     log_path = os.path.join(run_dir, "training_log.csv")
-    with open(log_path, "w", newline="") as f:
-        csv.writer(f).writerow(["epoch", "train_loss", "val_overlap", "val_macro_f1", "val_event_f1_50", "score", "best"])
+    if not (resume and os.path.isfile(log_path)):
+        with open(log_path, "w", newline="") as f:
+            csv.writer(f).writerow(["epoch", "train_loss", "val_loss", "val_overlap", "val_macro_f1", "val_event_f1_50",
+                                    "score", "best"])
 
-    counts = np.zeros(NUM_CLASSES)
-    best_score, best_epoch, stale = -1.0, 0, 0
+    ts = resume.get("train_state", {}) if resume else {}
+    counts = np.asarray(ts.get("counts", np.zeros(NUM_CLASSES)), dtype=np.float64)
+    best_score, best_epoch, stale = ts.get("best_score", -1.0), ts.get("best_epoch", 0), ts.get("stale", 0)
+    history = list(ts.get("history", []))
+    start_epoch = int(resume["epoch"]) + 1 if resume else 1
     best_path = os.path.join(run_dir, "best_model.pt")
     val_frames = int(cfg.val_hours_per_epoch * 3600 / FRAME_SEC / max(1, len(val_units)))
     decoder = DecoderConfig(prior_weight=0.5)
     t_start = time.perf_counter()
-    history = []
+    batch_every = max(1, steps // 25)
+    ema = None
+    for row in history:                      # replay earlier epochs into the live plot
+        if on_epoch:
+            on_epoch(dict(row, replay=True))
 
-    for epoch in range(1, cfg.epochs + 1):
+    for epoch in range(start_epoch, cfg.epochs + 1):
         if should_stop and should_stop():
             break
         model.train()
@@ -255,12 +363,17 @@ def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_di
             counts += np.bincount(yv, minlength=NUM_CLASSES)[:NUM_CLASSES]
             logits = model(x)
             loss = F.cross_entropy(logits, y, ignore_index=-1, label_smoothing=cfg.label_smoothing)
+            for g in opt.param_groups:
+                g["lr"] = cfg.lr * lr_factor(global_step, total_steps)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            sched.step()
+            global_step += 1
             loss_sum += float(loss.item())
+            ema = float(loss.item()) if ema is None else 0.9 * ema + 0.1 * float(loss.item())
+            if on_batch and (step % batch_every == 0 or step == steps - 1):
+                on_batch((epoch - 1) + (step + 1) / steps, ema)
             if progress and (step % 5 == 0 or step == steps - 1):
                 progress(f"Epoch {epoch}/{cfg.epochs}  step {step + 1}/{steps}  loss {loss_sum / (step + 1):.3f}",
                          ((epoch - 1) + (step + 1) / steps) / cfg.epochs)
@@ -270,9 +383,14 @@ def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_di
 
         if should_stop and should_stop():
             break
-        if progress:
-            progress(f"Epoch {epoch}/{cfg.epochs}  validating...", epoch / cfg.epochs)
-        m = _validate(model, val_units, stats, [decoder], device, val_frames, should_stop)[0]
+        def vreport(msg, frac, epoch=epoch):
+            if progress:
+                progress(f"Epoch {epoch}/{cfg.epochs}  validating {msg}", epoch / cfg.epochs)
+        try:
+            ms, val_loss = _validate(model, val_units, stats, [decoder], device, val_frames, should_stop, vreport)
+        except InterruptedError:
+            break
+        m = ms[0]
         sc = score_of(m)
         is_best = sc > best_score + 1e-4
         if is_best:
@@ -281,12 +399,17 @@ def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_di
                                       {"epoch": epoch, "val_metrics": _jsonable(m)})
         else:
             stale += 1
-        save_segmenter_checkpoint(os.path.join(run_dir, "last_model.pt"), model, stats, decoder, config, {"epoch": epoch})
-        row = {"epoch": epoch, "train_loss": train_loss, "val_overlap": m["overlap_rate"], "val_macro_f1": m["macro_f1"],
-               "val_event_f1_50": m["event_f1_50"], "score": sc, "best_epoch": best_epoch, "is_best": is_best}
+        row = {"epoch": epoch, "train_loss": float(train_loss), "val_loss": float(val_loss),
+               "val_overlap": float(m["overlap_rate"]), "val_macro_f1": float(m["macro_f1"]),
+               "val_event_f1_50": float(m["event_f1_50"]), "score": float(sc), "best_epoch": int(best_epoch),
+               "is_best": bool(is_best)}
         history.append(row)
+        save_segmenter_checkpoint(os.path.join(run_dir, "last_model.pt"), model, stats, decoder, config, {
+            "epoch": epoch, "global_step": global_step, "optimizer_state_dict": opt.state_dict(),
+            "train_state": {"counts": counts.tolist(), "best_score": float(best_score), "best_epoch": int(best_epoch),
+                            "stale": int(stale), "history": list(history)}})
         with open(log_path, "a", newline="") as f:
-            csv.writer(f).writerow([epoch, f"{train_loss:.5f}", f"{m['overlap_rate']:.4f}", f"{m['macro_f1']:.4f}",
+            csv.writer(f).writerow([epoch, f"{train_loss:.5f}", f"{val_loss:.5f}", f"{m['overlap_rate']:.4f}", f"{m['macro_f1']:.4f}",
                                     f"{m['event_f1_50']:.4f}", f"{sc:.4f}", int(is_best)])
         if on_epoch:
             on_epoch(row)
@@ -295,15 +418,25 @@ def train_segmenter(recordings: Sequence[Recording], cfg: SegTrainConfig, out_di
             break
 
     if not os.path.isfile(best_path):
-        raise RuntimeError("Training stopped before the first validation; no checkpoint was saved.")
+        if should_stop and should_stop():
+            raise InterruptedError("Training stopped before the first validation; no checkpoint was saved.")
+        raise RuntimeError("Training ended before the first validation; no checkpoint was saved.")
 
     model, stats, decoder, payload = load_segmenter_checkpoint(best_path, device)
     final_metrics = payload.get("val_metrics", {})
+    results = None
     if cfg.calibrate_decoder and not (should_stop and should_stop()):
-        if progress:
-            progress("Calibrating decoder on validation data...", 1.0)
         grid = [DecoderConfig(duration_scale=d, prior_weight=p) for d in (0.5, 1.0, 1.5) for p in (0.0, 0.5, 1.0)]
-        results = _validate(model, val_units, stats, grid, device, None, should_stop)
+
+        def creport(msg, frac):
+            if progress:
+                progress(f"Calibrating decoder on validation data: {msg}", frac)
+        say("Training finished; calibrating the decoder on the validation recordings…")
+        try:
+            results, _ = _validate(model, val_units, stats, grid, device, None, should_stop, creport)
+        except InterruptedError:
+            results = None
+    if cfg.calibrate_decoder and results is not None and not (should_stop and should_stop()):
         j = int(np.argmax([score_of(r) for r in results]))
         decoder = grid[j]
         final_metrics = _jsonable(results[j])

@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from . import theme
-from .epg_io import CLASS_COLORS, CLASS_NAMES, NUM_CLASSES, Recording, discover_recordings, hour_number, points_to_dense, runs
+from .epg_io import class_colors, CLASS_NAMES, NUM_CLASSES, Recording, discover_recordings, hour_number, points_to_dense, runs
 from .metrics import evaluate
 from .widgets import SegmentBand
 from .workers import TaskWorker
@@ -138,7 +138,7 @@ class EvaluationDialog(QDialog):
         self.etho.addItem(self.band_pr, ignoreBounds=True)
         rv.addWidget(self.etho, 1)
         legend = QHBoxLayout()
-        for name, col in zip(CLASS_NAMES, CLASS_COLORS):
+        for name, col in zip(CLASS_NAMES, class_colors()):
             sw = QLabel(f"<span style='color:{col}'>■</span> {name}")
             legend.addWidget(sw)
         legend.addStretch(1)
@@ -167,10 +167,16 @@ class EvaluationDialog(QDialog):
 
     def _recordings_for_target(self, mode: str) -> Optional[List[Recording]]:
         if mode == "folder":
-            folder = QFileDialog.getExistingDirectory(self, "Folder of annotated recordings", self.main.data_edit.text())
-            return discover_recordings(folder) if folder else None
+            folders = self.main.train_folders()
+            folder = QFileDialog.getExistingDirectory(self, "Folder of annotated recordings (subfolders included)",
+                                                      folders[0] if folders else self.main.data_dir)
+            return discover_recordings(folder, recursive=True) if folder else None
         cfg = self._run_config()
-        names = set(cfg.get("val_units", []))
+        files = [Recording.from_dict(d) for d in cfg.get("recording_files", [])]
+        ids = set(cfg.get("val_ids", []))
+        if files and ids:
+            return [r for r in files if r.uid in ids and all(os.path.isfile(p) for p in r.signal_paths)]
+        names = set(cfg.get("val_units", []))          # runs from older versions
         return [r for r in discover_recordings(cfg.get("data_dir", "")) if r.name in names]
 
     def run(self):
@@ -246,7 +252,7 @@ class EvaluationDialog(QDialog):
 
         for c in range(NUM_CLASSES):
             name = QTableWidgetItem(CLASS_NAMES[c])
-            name.setBackground(QBrush(QColor(CLASS_COLORS[c])))
+            name.setBackground(QBrush(QColor(class_colors()[c])))
             name.setForeground(QBrush(QColor("#101010")))
             self.class_table.setItem(c, 0, name)
             bm = m["boundary_mae_per_class"][c]
@@ -290,7 +296,7 @@ class EvaluationDialog(QDialog):
             segs = [r for r in runs(arr) if r[0] >= 0]
             band.set_segments(np.array([p["t0"] + s for _, s, _ in segs], float),
                               np.array([p["t0"] + e for _, _, e in segs], float),
-                              [QColor(CLASS_COLORS[k]) for k, _, _ in segs])
+                              [QColor(class_colors()[k]) for k, _, _ in segs])
         self.etho.setXRange(p["t0"], p["t0"] + len(p["gt"]), padding=0.01)
         self.etho.setLimits(xMin=p["t0"], xMax=p["t0"] + len(p["gt"]))
 

@@ -77,6 +77,13 @@ QComboBox QAbstractItemView {{ background: {PANEL}; border: 1px solid {BORDER}; 
 QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ width: 14px; }}
 
 QCheckBox, QRadioButton {{ spacing: 6px; }}
+QAbstractSpinBox[stepper="true"] {{ padding-left: 6px; padding-right: 6px; }}
+QAbstractSpinBox[stepper="true"]::up-button, QAbstractSpinBox[stepper="true"]::down-button {{ width: 0px; border: none; }}
+QAbstractSpinBox[stepper="true"]::up-arrow, QAbstractSpinBox[stepper="true"]::down-arrow {{ width: 0px; height: 0px; }}
+QToolButton[role="step"] {{ background: {RAISED}; border: 1px solid {BORDER}; border-radius: 4px;
+                           font-weight: 600; padding: 0; min-height: 22px; }}
+QToolButton[role="step"]:hover {{ background: #323c48; border-color: {ACCENT}; }}
+QToolButton[role="step"]:pressed {{ background: {ACCENT_DIM}; }}
 
 QTableView {{ background: {SURFACE}; alternate-background-color: #252c36; border: 1px solid {BORDER};
              gridline-color: {BORDER}; selection-background-color: {ACCENT_DIM}; selection-color: white; }}

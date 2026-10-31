@@ -15,14 +15,17 @@ class TaskWorker(QThread):
     progress = pyqtSignal(str, float)
     message = pyqtSignal(str)
     epoch_done = pyqtSignal(dict)
+    batch_done = pyqtSignal(float, float)
     done = pyqtSignal(object)
     failed = pyqtSignal(str)
     cancelled = pyqtSignal()
 
-    def __init__(self, fn: Callable[["TaskWorker"], Any], name: str = "task", parent=None):
+    def __init__(self, fn: Callable[["TaskWorker"], Any], name: str = "task", parent=None,
+                 keep_result_on_stop: bool = False):
         super().__init__(parent)
         self.fn = fn
         self.name = name
+        self.keep_result_on_stop = keep_result_on_stop
         self._stop = False
 
     def stop(self):
@@ -40,10 +43,13 @@ class TaskWorker(QThread):
     def epoch(self, row: dict):
         self.epoch_done.emit(dict(row))
 
+    def batch(self, x: float, loss: float):
+        self.batch_done.emit(float(x), float(loss))
+
     def run(self):
         try:
             result = self.fn(self)
-            if self._stop:
+            if self._stop and not self.keep_result_on_stop:
                 self.cancelled.emit()
             else:
                 self.done.emit(result)

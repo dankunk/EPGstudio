@@ -56,11 +56,22 @@ ARCH_LABELS = {"resnet": "ResNet", "cnn1d": "CNN1D", "mlp": "MLP", "cnn2d": "CNN
 
 def ana_table(points: Sequence[AnnotationPoint]) -> Tuple[np.ndarray, np.ndarray]:
     """``read_signal`` ANA handling: keep (label, time), drop labels 9/10/11,
-    drop duplicate times (keep first). Returns (labels, times)."""
+    drop duplicate times (keep first). Returns (labels, times). User-defined codes
+    outside the reference set follow their training label from the waveform
+    registry (e.g. pathway A/B mapped to C)."""
+    from .epg_io import CLASS_TO_CODE, LABEL_CONTINUE, label_rule
     labels, times, seen = [], [], set()
     for p in points:
         if p.code in (9, 10, 11):
             continue
+        code = int(p.code)
+        if code not in (1, 2, 3, 4, 5, 6, 7, 8, 12, 99):
+            # user-defined code (not in the reference): follow its training label
+            r = label_rule(code)
+            if r == LABEL_CONTINUE:
+                continue
+            if r >= 0:
+                p = AnnotationPoint(CLASS_TO_CODE[r], p.time_sec, p.voltage)
         if p.time_sec in seen:
             continue
         seen.add(p.time_sec)
@@ -549,13 +560,18 @@ def build_window_dataset(recordings: Sequence[Recording], cfg: DiscoConfig,
 def train_disco(recordings: Sequence[Recording], cfg: DiscoConfig, progress: Optional[ProgressFn] = None,
                 should_stop: Optional[Callable[[], bool]] = None,
                 on_epoch: Optional[Callable[[dict], None]] = None,
-                device: Optional[str] = None) -> Tuple[nn.Module, dict]:
-    """EPGSegment.get_dataloaders + train + evaluate('test'), as in the reference."""
+                device: Optional[str] = None,
+                on_batch: Optional[Callable[[float, float], None]] = None,
+                init_state: Optional[dict] = None) -> Tuple[nn.Module, dict]:
+    """EPGSegment.get_dataloaders + train + evaluate('test'), as in the reference.
+    ``init_state`` (a state dict) starts from existing weights instead of the seeded init."""
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     data, labels = build_window_dataset(recordings, cfg, progress)
     tr, va, te = train_validation_test_split(labels, cfg.split, cfg.random_state)
 
     model = get_model(cfg.arch, cfg.method).to(device)
+    if init_state is not None:
+        model.load_state_dict(init_state)
     if cfg.optimizer == "SGD":
         opt = torch.optim.SGD(model.parameters(), lr=cfg.lr, momentum=0.9, weight_decay=0.001)
     else:
@@ -588,6 +604,7 @@ def train_disco(recordings: Sequence[Recording], cfg: DiscoConfig, progress: Opt
               "split_sizes": [int(len(tr)), int(len(va)), int(len(te))]}
     stopper = EarlyStopper(cfg.early_stop_patience, cfg.early_stop_min_delta)
     early_state = None
+    ema = None
     t0 = time.perf_counter()
     for epoch in range(cfg.n_epochs):
         if should_stop and should_stop():
@@ -600,7 +617,10 @@ def train_disco(recordings: Sequence[Recording], cfg: DiscoConfig, progress: Opt
             loss = loss_fn(out, yb)
             opt.zero_grad(); loss.backward(); opt.step()
             tot += loss.item(); n_b += 1
+            ema = loss.item() if ema is None else 0.9 * ema + 0.1 * loss.item()
             correct += (out.detach().argmax(-1) == yb).sum().item(); n += len(yb)
+            if on_batch and (bi % max(1, n_batches // 25) == 0 or bi == n_batches - 1):
+                on_batch(epoch + (bi + 1) / n_batches, ema)
             if progress and (bi % 20 == 0):
                 progress(f"Epoch {epoch + 1}/{cfg.n_epochs}", (epoch + bi / n_batches) / cfg.n_epochs)
         val_loss, vp = evaluate(va)
@@ -682,8 +702,13 @@ def to_ana(pred_encoded: np.ndarray, voltage: Optional[np.ndarray] = None,
 def train_disco_run(recordings: Sequence[Recording], cfg: DiscoConfig, out_dir: str, run_name: str = "disco",
                     progress: Optional[ProgressFn] = None, should_stop: Optional[Callable[[], bool]] = None,
                     on_epoch: Optional[Callable[[dict], None]] = None,
-                    log: Optional[Callable[[str], None]] = None, device: Optional[str] = None) -> Tuple[str, dict]:
+                    log: Optional[Callable[[str], None]] = None, device: Optional[str] = None,
+                    on_batch: Optional[Callable[[float, float], None]] = None,
+                    init_from: Optional[str] = None, meta: Optional[dict] = None) -> Tuple[str, dict]:
     """Train like ``EPGSegment.train`` and save an EPG-Studio run folder.
+
+    ``init_from`` fine-tunes from an existing DiscoEPG checkpoint (EPG-Studio or a
+    pickled reference model); its network and feature type are used.
 
     As in the reference, the final-epoch model is kept (``best_model.pt``); the
     model at the early-stopping epoch is saved alongside as ``early_stopped.pt``."""
@@ -692,7 +717,15 @@ def train_disco_run(recordings: Sequence[Recording], cfg: DiscoConfig, out_dir: 
     from datetime import datetime
 
     say = log or (lambda s: None)
-    model, result = train_disco(recordings, cfg, progress, should_stop, on_epoch, device)
+    init_state = None
+    if init_from:
+        m0, c0, _ = load_disco_checkpoint(init_from, "cpu")
+        cfg.arch, cfg.method = c0.arch, c0.method
+        init_state = {k: v.detach().clone() for k, v in m0.state_dict().items()}
+        say(f"Fine-tuning DiscoEPG {ARCH_LABELS.get(cfg.arch, cfg.arch)} ({cfg.method}) from {os.path.basename(init_from)}")
+    model, result = train_disco(recordings, cfg, progress, should_stop, on_epoch, device, on_batch, init_state)
+    if not result["training_loss"]:
+        raise InterruptedError("Training stopped before the first epoch finished.")
     stamp = datetime.now().strftime("%y%m%d_%H%M%S")
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in run_name) or "disco"
     run_dir = os.path.join(out_dir, f"{stamp}.disco_{cfg.arch}.{safe}.n={len(recordings)}")
@@ -705,8 +738,10 @@ def train_disco_run(recordings: Sequence[Recording], cfg: DiscoConfig, out_dir: 
     config = {"run_name": run_name, "created": stamp, "architecture": f"disco_{cfg.arch}", "disco": asdict(cfg),
               "recordings": [r.name for r in recordings], "test_score": result.get("test_score", {}),
               "n_windows": result["n_windows"], "split_sizes": result["split_sizes"],
-              "early_stopping_epoch": result["early_stopping_epoch"],
+              "early_stopping_epoch": result["early_stopping_epoch"], "initialized_from": init_from,
+              "recording_files": [r.to_dict() for r in recordings],
               "data_dir": os.path.dirname(recordings[0].signal_paths[0]) if recordings else ""}
+    config.update(meta or {})
     with open(os.path.join(run_dir, "training_config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
     say(f"DiscoEPG {ARCH_LABELS[cfg.arch]} trained on {result['n_windows']} windows; test windows: "

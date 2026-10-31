@@ -102,6 +102,109 @@ def _transition_matrix(stats: DecoderStats, cfg: DecoderConfig) -> np.ndarray:
     return logA
 
 
+def _decoder_params(stats: DecoderStats, cfg: DecoderConfig, K: int):
+    fs = stats.frame_sec
+    m = np.array([int(np.clip(round(stats.min_dur_sec[k] * cfg.duration_scale / fs), 1, cfg.max_min_frames))
+                  for k in range(K)], dtype=np.int64)
+    mean_frames = np.array([max(stats.mean_dur_sec[k] / fs, m[k] + 1.0) for k in range(K)])
+    tail = np.maximum(mean_frames - m + 1.0, 1.5)
+    p_stay = 1.0 - 1.0 / tail
+    log_stay = np.log(p_stay)
+    log_exit = np.log(1.0 - p_stay) - cfg.switch_penalty
+    logA = _transition_matrix(stats, cfg)
+    start = np.asarray(stats.start_counts, dtype=np.float64) + 0.2
+    start[0] += 1.0
+    log_start = np.log(start / start.sum())
+    return m, log_stay, log_exit, logA, log_start
+
+
+def _core_py(emis, m, log_stay, log_exit, logA, log_start):
+    """Duration-constrained Viterbi in semi-Markov form.
+
+    ``L[k]`` is the best score of being in the open-ended tail of class k at time t
+    (bout already >= m_k frames). A bout of class k entered at time s contributes
+    ``E[s, k] + sum(emis[s:s+m_k, k])`` before reaching its tail. Back-pointers:
+    ``stay[t, k]`` (tail looped vs. just completed its minimum), ``src[t, k]``
+    (class we came from when entering k at t, -1 = start of recording)."""
+    T, K = emis.shape
+    cs = np.zeros((T + 1, K))
+    cs[1:] = np.cumsum(emis, axis=0)
+    E = np.full((T, K), NEG)
+    src = np.full((T, K), -1, dtype=np.int64)
+    stay = np.zeros((T, K), dtype=np.bool_)
+    L = np.full(K, NEG)
+    for k in range(K):
+        E[0, k] = log_start[k]
+        if m[k] == 1:
+            L[k] = log_start[k] + emis[0, k]
+    for t in range(1, T):
+        ex = L + log_exit
+        for l in range(K):
+            best, arg = NEG, -1
+            for k in range(K):
+                v = ex[k] + logA[k, l]
+                if v > best:
+                    best, arg = v, k
+            E[t, l] = best
+            src[t, l] = arg
+        newL = np.empty(K)
+        for k in range(K):
+            a = L[k] + log_stay[k] + emis[t, k]
+            s0 = t - m[k] + 1
+            b = E[s0, k] + cs[t + 1, k] - cs[s0, k] if s0 >= 0 else NEG
+            if a >= b:
+                newL[k] = a
+                stay[t, k] = True
+            else:
+                newL[k] = b
+        L = newL
+    return L, E, src, stay, cs
+
+
+try:  # optional JIT: ~100x faster decoding
+    from numba import njit as _njit
+    _core = _njit(cache=True)(_core_py)
+except Exception:  # pragma: no cover - numba not installed
+    _core = None
+
+
+def _core_fallback(emis, m, log_stay, log_exit, logA, log_start):
+    """Same algorithm on Python lists (faster than numpy for 7-element vectors)."""
+    T, K = emis.shape
+    cs_arr = np.zeros((T + 1, K))
+    cs_arr[1:] = np.cumsum(emis, axis=0)
+    e = emis.tolist(); cs = cs_arr.tolist()
+    A = logA.tolist(); lst = log_stay.tolist(); lex = log_exit.tolist(); mm = [int(x) for x in m]
+    rk = range(K)
+    E = [[NEG] * K for _ in range(T)]
+    src = [[-1] * K for _ in range(T)]
+    stay = [[False] * K for _ in range(T)]
+    E[0] = [float(x) for x in log_start]
+    L = [log_start[k] + e[0][k] if mm[k] == 1 else NEG for k in rk]
+    for t in range(1, T):
+        ex = [L[k] + lex[k] for k in rk]
+        Et, St = E[t], src[t]
+        for l in rk:
+            best, arg = NEG, -1
+            for k in rk:
+                v = ex[k] + A[k][l]
+                if v > best:
+                    best, arg = v, k
+            Et[l] = best; St[l] = arg
+        et, cst, stt = e[t], cs[t + 1], stay[t]
+        newL = [0.0] * K
+        for k in rk:
+            a = L[k] + lst[k] + et[k]
+            s0 = t - mm[k] + 1
+            b = E[s0][k] + cst[k] - cs[s0][k] if s0 >= 0 else NEG
+            if a >= b:
+                newL[k] = a; stt[k] = True
+            else:
+                newL[k] = b
+        L = newL
+    return (np.array(L), np.array(E), np.array(src, dtype=np.int64), np.array(stay, dtype=bool), cs_arr)
+
+
 def viterbi(log_post: np.ndarray, stats: DecoderStats, cfg: Optional[DecoderConfig] = None) -> np.ndarray:
     """Decode ``log_post`` (T x K log posteriors) to a length-T label path."""
     cfg = cfg or DecoderConfig()
@@ -116,81 +219,40 @@ def viterbi(log_post: np.ndarray, stats: DecoderStats, cfg: Optional[DecoderConf
     emis = log_post.astype(np.float64) - cfg.prior_weight * np.log(prior)[None, :]
     present = np.asarray(stats.class_present if stats.class_present else [True] * K, dtype=bool)
     emis[:, ~present] = NEG
+    emis = np.ascontiguousarray(emis)
+    m, log_stay, log_exit, logA, log_start = _decoder_params(stats, cfg, K)
 
-    fs = stats.frame_sec
-    m = np.array([int(np.clip(round(stats.min_dur_sec[k] * cfg.duration_scale / fs), 1, cfg.max_min_frames))
-                  for k in range(K)])
-    mean_frames = np.array([max(stats.mean_dur_sec[k] / fs, m[k] + 1.0) for k in range(K)])
-    tail = np.maximum(mean_frames - m + 1.0, 1.5)
-    p_stay = 1.0 - 1.0 / tail
-    log_stay = np.log(p_stay)
-    log_exit = np.log(1.0 - p_stay) - cfg.switch_penalty
-    logA = _transition_matrix(stats, cfg)
-    start = np.asarray(stats.start_counts, dtype=np.float64) + 0.2
-    start[0] += 1.0
-    log_start = np.log(start / start.sum())
+    core = _core if _core is not None else _core_fallback
+    L, E, src, stay, cs = core(emis, m, log_stay, log_exit, logA, log_start)
 
-    off = np.concatenate([[0], np.cumsum(m)[:-1]])
-    first = off
-    last = off + m - 1
-    S = int(m.sum())
-    state_cls = np.repeat(np.arange(K), m)
-    internal = np.array([s for k in range(K) for s in range(off[k] + 1, off[k] + m[k] - 1)], dtype=np.int64)
-    multi = m > 1
-    single = ~multi
+    # Final state: an open tail, or a bout still inside its minimum length at the end.
+    best, best_k, best_s = NEG, 0, -1
+    for k in range(K):
+        if L[k] > best:
+            best, best_k, best_s = L[k], k, -1
+        for j in range(min(int(m[k]) - 1, T)):
+            s0 = T - 1 - j
+            v = E[s0, k] + cs[T, k] - cs[s0, k]
+            if v > best:
+                best, best_k, best_s = v, k, s0
 
-    score = np.full(S, NEG)
-    score[first] = log_start + emis[0]
-    from_cls = np.zeros((T, K), dtype=np.int8)     # entry source class, -1 = stayed (m==1)
-    last_self = np.zeros((T, K), dtype=bool)       # last state: looped (True) or advanced
-
-    for t in range(1, T):
-        prev = score
-        new = np.full(S, NEG)
-        if internal.size:
-            new[internal] = prev[internal - 1]
-        exit_sc = prev[last] + log_exit                      # (K,)
-        cand = exit_sc[:, None] + logA                       # (K_from, K_to)
-        src = np.argmax(cand, axis=0)
-        entry = cand[src, np.arange(K)]
-        # classes with chains: entry to first, last from loop or chain
-        stay_sc = prev[last] + log_stay
-        adv_sc = np.where(multi, prev[np.maximum(last - 1, 0)], NEG)
-        loop = stay_sc >= adv_sc
-        new_last = np.where(loop, stay_sc, adv_sc)
-        last_self[t] = loop
-        fc = src.astype(np.int8)
-        # single-state classes: first == last, choose between entry and loop
-        if single.any():
-            stay_single = stay_sc
-            better_stay = single & (stay_single >= entry)
-            entry = np.where(better_stay, stay_single, entry)
-            fc = np.where(better_stay, -1, fc).astype(np.int8)
-        from_cls[t] = fc
-        new[last[multi]] = new_last[multi]
-        new[first[multi]] = entry[multi]
-        new[first[single]] = entry[single]
-        new += emis[t, state_cls]
-        # renormalise to avoid drift
-        score = new - new.max()
-
-    # backtrace
     path = np.empty(T, dtype=np.int64)
-    s = int(np.argmax(score))
-    for t in range(T - 1, -1, -1):
-        k = state_cls[s]
-        path[t] = k
-        if t == 0:
+    t, k = T - 1, best_k
+    if best_s >= 0:              # partial final bout
+        path[best_s:] = k
+        prev = src[best_s, k]
+        t, k = best_s - 1, prev
+    while t >= 0:
+        if stay[t, k] and t > 0:
+            path[t] = k
+            t -= 1
+            continue
+        s0 = t - int(m[k]) + 1
+        path[max(s0, 0):t + 1] = k
+        if s0 <= 0:
             break
-        if m[k] == 1:
-            src = from_cls[t, k]
-            s = last[k] if src < 0 else last[int(src)]
-        elif s == first[k]:
-            s = last[int(from_cls[t, k])]
-        elif s == last[k]:
-            s = s if last_self[t, k] else s - 1
-        else:
-            s = s - 1
+        k = int(src[s0, k])
+        t = s0 - 1
     return path
 
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -24,49 +24,132 @@ import numpy as np
 # Waveform definitions
 # ---------------------------------------------------------------------------
 
-# Colorblind-safe palette (variant of Paul Tol "muted", lightened for a dark UI).
-WAVEFORM_SPECS: Dict[int, Dict[str, str]] = {
-    1: {"name": "NP", "desc": "Non-probing", "color": "#8C96A3"},
-    2: {"name": "C", "desc": "Pathway", "color": "#88CCEE"},
-    3: {"name": "E1e", "desc": "Extracellular E1", "color": "#7FD1C2"},
-    4: {"name": "E1", "desc": "Phloem salivation", "color": "#44AA99"},
-    5: {"name": "E2", "desc": "Phloem ingestion", "color": "#C9C25B"},
-    6: {"name": "F", "desc": "Derailed stylet mechanics", "color": "#CC6677"},
-    7: {"name": "G", "desc": "Xylem ingestion", "color": "#B5487F"},
-    8: {"name": "pd", "desc": "Potential drop", "color": "#E0A3D6"},
-    9: {"name": "pd-II2", "desc": "pd subphase II-2", "color": "#C98FC0"},
-    10: {"name": "pd-II3", "desc": "pd subphase II-3", "color": "#B57DAC"},
-    11: {"name": "D", "desc": "Waveform D", "color": "#D9A066"},
-    12: {"name": "End", "desc": "End of recording", "color": "#FFFFFF"},
-    99: {"name": "End", "desc": "End of recording", "color": "#FFFFFF"},
-}
-
 END_CODES = frozenset({12, 99})
-SUBPHASE_CODES = frozenset({9, 10, 11})   # dropped before labelling (as in DiscoEPG)
-# Codes offered as annotation shortcuts (key == Stylet+ code).
-ANNOTATION_CODES: Tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8)
 
-# Model classes (DiscoEPG order).
+# Model classes (DiscoEPG order). Models always predict these seven waveforms.
 CLASS_CODES: Tuple[int, ...] = (1, 2, 4, 5, 6, 7, 8)
 CLASS_NAMES: Tuple[str, ...] = ("NP", "C", "E1", "E2", "F", "G", "pd")
 NUM_CLASSES = len(CLASS_CODES)
 CODE_TO_CLASS: Dict[int, int] = {c: i for i, c in enumerate(CLASS_CODES)}
 CLASS_TO_CODE: Dict[int, int] = {i: c for i, c in enumerate(CLASS_CODES)}
-CLASS_COLORS: Tuple[str, ...] = tuple(WAVEFORM_SPECS[c]["color"] for c in CLASS_CODES)
 IGNORE_LABEL = -1
+LABEL_CONTINUE = -2       # row is part of the preceding waveform (e.g. pd subphases)
 
-NAME_TO_CODE: Dict[str, int] = {v["name"].lower(): k for k, v in WAVEFORM_SPECS.items() if k != 99}
-NAME_TO_CODE.update({"np": 1, "e1e": 3, "t": 99, "end": 99})
+TRAIN_CONTINUE = "continue"
+TRAIN_IGNORE = "ignore"
+
+
+@dataclass
+class WaveformDef:
+    """A waveform the user can annotate.
+
+    ``train_as`` says how the code is treated when building model labels: one of
+    ``CLASS_NAMES``; ``"continue"`` (the row is dropped so the preceding waveform
+    carries on, as DiscoEPG does for pd subphases); or ``"ignore"`` (unlabelled)."""
+    code: int
+    name: str
+    desc: str = ""
+    color: str = "#BDBDBD"
+    key: str = ""             # portable QKeySequence text, e.g. "1" or "F10"
+    button: bool = True
+    train_as: str = TRAIN_IGNORE
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @staticmethod
+    def from_dict(d: dict) -> "WaveformDef":
+        return WaveformDef(**{k: v for k, v in d.items() if k in WaveformDef.__dataclass_fields__})
+
+
+# Colorblind-aware defaults (Paul Tol "muted", lightened for a dark UI); pd
+# subphases use violet hues next to pd so they read as part of the same event.
+DEFAULT_WAVEFORMS: Tuple[WaveformDef, ...] = (
+    WaveformDef(1, "NP", "Non-probing", "#8C96A3", "1", True, "NP"),
+    WaveformDef(2, "C", "Pathway", "#88CCEE", "2", True, "C"),
+    WaveformDef(3, "E1e", "Extracellular E1", "#7FD1C2", "3", True, TRAIN_IGNORE),
+    WaveformDef(4, "E1", "Phloem salivation", "#44AA99", "4", True, "E1"),
+    WaveformDef(5, "E2", "Phloem ingestion", "#C9C25B", "5", True, "E2"),
+    WaveformDef(6, "F", "Derailed stylet mechanics", "#CC6677", "6", True, "F"),
+    WaveformDef(7, "G", "Xylem ingestion", "#B5487F", "7", True, "G"),
+    WaveformDef(8, "pd", "Potential drop", "#E0A3D6", "8", True, "pd"),
+    WaveformDef(9, "pd-II2", "pd subphase II-2", "#B48BEA", "9", True, TRAIN_CONTINUE),
+    WaveformDef(10, "pd-II3", "pd subphase II-3", "#8C77E0", "F10", True, TRAIN_CONTINUE),
+    WaveformDef(11, "D", "Waveform D", "#D9A066", "", False, TRAIN_CONTINUE),
+)
+
+# Extra colours offered for user-defined waveforms (Tol "light" + "vibrant").
+EXTRA_COLORS: Tuple[str, ...] = ("#EE8866", "#EEDD88", "#FFAABB", "#99DDFF", "#BBCC33", "#AAAA00",
+                                 "#77AADD", "#EE7733", "#33BBEE", "#EE3377", "#009988", "#DDDDDD")
+
+_REGISTRY: Dict[int, WaveformDef] = {w.code: w for w in DEFAULT_WAVEFORMS}
+
+
+def waveforms() -> List[WaveformDef]:
+    """User-annotatable waveforms, sorted by code."""
+    return [_REGISTRY[c] for c in sorted(_REGISTRY)]
+
+
+def set_waveforms(defs: Sequence[WaveformDef]) -> None:
+    global _REGISTRY
+    _REGISTRY = {int(w.code): w for w in defs if int(w.code) not in END_CODES}
+
+
+def default_waveforms() -> List[WaveformDef]:
+    return [WaveformDef(**asdict(w)) for w in DEFAULT_WAVEFORMS]
+
+
+def get_waveform(code: int) -> Optional[WaveformDef]:
+    return _REGISTRY.get(int(code))
 
 
 def waveform_name(code: int) -> str:
-    spec = WAVEFORM_SPECS.get(int(code))
-    return spec["name"] if spec else f"#{code}"
+    if int(code) in END_CODES:
+        return "End"
+    w = _REGISTRY.get(int(code))
+    return w.name if w else f"#{code}"
 
 
 def waveform_color(code: int) -> str:
-    spec = WAVEFORM_SPECS.get(int(code))
-    return spec["color"] if spec else "#BDBDBD"
+    if int(code) in END_CODES:
+        return "#FFFFFF"
+    w = _REGISTRY.get(int(code))
+    return w.color if w else "#BDBDBD"
+
+
+def class_colors() -> Tuple[str, ...]:
+    return tuple(waveform_color(c) for c in CLASS_CODES)
+
+
+def label_rule(code: int) -> int:
+    """Model label for an annotation code: a class index, ``LABEL_CONTINUE`` or
+    ``IGNORE_LABEL``. Codes not in the registry fall back to the standard map."""
+    w = _REGISTRY.get(int(code))
+    if w is None:
+        return CODE_TO_CLASS.get(int(code), IGNORE_LABEL)
+    if w.train_as == TRAIN_CONTINUE:
+        return LABEL_CONTINUE
+    if w.train_as in CLASS_NAMES:
+        return CLASS_NAMES.index(w.train_as)
+    return IGNORE_LABEL
+
+
+def label_map() -> Dict[int, str]:
+    return {w.code: w.train_as for w in waveforms()}
+
+
+def name_to_code(name: str) -> int:
+    n = name.strip().lower()
+    if n in ("t", "end"):
+        return 99
+    for w in _REGISTRY.values():
+        if w.name.lower() == n:
+            return w.code
+    return {"np": 1, "e1e": 3}.get(n, -1)
+
+
+# Backwards-compatible view used by older code paths.
+CLASS_COLORS: Tuple[str, ...] = class_colors()
 
 
 # Allowed transitions between model classes, derived from the DiscoEPG
@@ -148,7 +231,7 @@ def read_ana(path: str) -> AnaFile:
         try:
             code = int(float(raw_code.replace(",", ".")))
         except ValueError:
-            code = NAME_TO_CODE.get(raw_code.lower(), -1)
+            code = name_to_code(raw_code)
             if code < 0:
                 continue
         try:
@@ -308,6 +391,11 @@ class Recording:
     ana_path: Optional[str] = None
     _ana: Optional[AnaFile] = field(default=None, repr=False)
 
+    @property
+    def uid(self) -> str:
+        """Stable identifier: the recording's path without hour extension."""
+        return os.path.normcase(os.path.abspath(os.path.splitext(self.signal_paths[0])[0]))
+
     def load_signal(self) -> np.ndarray:
         return read_signal_files(self.signal_paths)
 
@@ -316,61 +404,162 @@ class Recording:
             self._ana = read_ana(self.ana_path)
         return self._ana
 
+    def to_dict(self) -> dict:
+        return {"name": self.name, "signals": list(self.signal_paths), "ana": self.ana_path}
 
-def discover_recordings(folder: str, require_ana: bool = True) -> List[Recording]:
-    """Find recordings in ``folder``.
+    @staticmethod
+    def from_dict(d: dict) -> "Recording":
+        return Recording(d["name"], list(d["signals"]), d.get("ana"))
 
-    Supports both layouts used in practice:
-      * signal and ``.ANA`` files side by side, and
-      * the DiscoEPG layout, where annotations live in a sibling ``<folder>_ANA``
-        directory (or ``folder`` contains ``<set>`` and ``<set>_ANA`` subfolders).
-    Files named ``*_pred.ANA`` are predictions and are never used as labels.
-    """
-    if not folder or not os.path.isdir(folder):
-        return []
 
-    sig_dirs = [folder]
-    ana_dirs = [folder]
-    sibling = folder.rstrip("/\\") + "_ANA"
-    if os.path.isdir(sibling):
-        ana_dirs.append(sibling)
-    try:
-        for sub in sorted(os.listdir(folder)):
-            full = os.path.join(folder, sub)
-            if os.path.isdir(full):
-                (ana_dirs if sub.upper().endswith("_ANA") else sig_dirs).append(full)
-    except OSError:
-        return []
+def match_key(base: str) -> str:
+    """Name used to pair signals with annotations. Stylet+ sometimes saves the
+    .ANA with a trailing underscore (``rec_.ANA`` for ``rec.D01``), so trailing
+    underscores are ignored when an exact match is not available."""
+    return re.sub(r"_+$", "", base.strip().lower())
 
-    signals: Dict[str, List[str]] = {}
-    display: Dict[str, str] = {}
-    for d in sig_dirs:
-        for fname in os.listdir(d):
-            if not is_signal_file(fname):
+
+def _ana_dirs_for(sig_dir: str) -> List[str]:
+    """Where annotations for recordings in ``sig_dir`` may live: next to them, in
+    a sibling ``<dir>_ANA`` folder (DiscoEPG layout), or in an ``ANA`` subfolder."""
+    base = sig_dir.rstrip("/\\")
+    return [sig_dir, base + "_ANA", os.path.join(sig_dir, "ANA"), os.path.join(sig_dir, "_ANA")]
+
+
+def _ana_index(d: str, cache: Dict[str, Tuple[Dict[str, str], Dict[str, str]]]):
+    if d not in cache:
+        exact: Dict[str, str] = {}
+        loose: Dict[str, str] = {}
+        try:
+            names = os.listdir(d) if os.path.isdir(d) else []
+        except OSError:
+            names = []
+        for fname in sorted(names):
+            b, ext = os.path.splitext(fname)
+            if ext.lower() != ".ana" or b.lower().endswith("_pred"):
+                continue
+            full = os.path.join(d, fname)
+            exact.setdefault(b.lower(), full)
+            loose.setdefault(match_key(b), full)
+        cache[d] = (exact, loose)
+    return cache[d]
+
+
+def find_ana(signal_path: str, cache: Optional[dict] = None) -> Optional[str]:
+    """Annotation file belonging to a signal file (exact name first, then
+    ignoring Stylet+'s trailing underscore)."""
+    cache = {} if cache is None else cache
+    base = os.path.splitext(os.path.basename(signal_path))[0]
+    dirs = _ana_dirs_for(os.path.dirname(signal_path) or ".")
+    for d in dirs:
+        exact, _ = _ana_index(d, cache)
+        if base.lower() in exact:
+            return exact[base.lower()]
+    for d in dirs:
+        _, loose = _ana_index(d, cache)
+        if match_key(base) in loose:
+            return loose[match_key(base)]
+    return None
+
+
+@dataclass
+class DiscoveryReport:
+    recordings: List[Recording]
+    unmatched_signals: List[str]      # recordings without an annotation
+    unmatched_anas: List[str]         # annotations without a recording
+    folders_scanned: int
+
+
+def _signal_dirs(folders: Sequence[str], recursive: bool) -> List[str]:
+    out: List[str] = []
+    for root in folders:
+        if not root or not os.path.isdir(root):
+            continue
+        if recursive:
+            for d, subdirs, _ in os.walk(root):
+                subdirs[:] = sorted(x for x in subdirs if not x.startswith("."))
+                out.append(d)
+        else:
+            out.append(root)
+            try:
+                out.extend(os.path.join(root, x) for x in sorted(os.listdir(root))
+                           if os.path.isdir(os.path.join(root, x)))
+            except OSError:
+                pass
+    seen, uniq = set(), []
+    for d in out:
+        k = os.path.normcase(os.path.abspath(d))
+        if k not in seen:
+            seen.add(k)
+            uniq.append(d)
+    return uniq
+
+
+def scan_recordings(folders, recursive: bool = True, require_ana: bool = True) -> DiscoveryReport:
+    """Find recordings under one or more folders (and, if ``recursive``, all of
+    their subfolders) and pair each with its .ANA file.
+
+    Hourly files ``name.D01 ... name.D0n`` form one recording. Annotations are
+    looked for next to the signals, in a sibling ``<folder>_ANA`` folder, or in an
+    ``ANA`` subfolder, by exact name and then ignoring trailing underscores.
+    Files named ``*_pred.ANA`` are predictions and are never used as labels."""
+    if isinstance(folders, str):
+        folders = [folders]
+    dirs = _signal_dirs(folders, recursive)
+    cache: dict = {}
+    groups: Dict[Tuple[str, str], List[str]] = {}
+    display: Dict[Tuple[str, str], str] = {}
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fname in names:
+            if not is_signal_file(fname) or not os.path.isfile(os.path.join(d, fname)):
                 continue
             base = os.path.splitext(fname)[0]
-            key = base.lower()
-            signals.setdefault(key, []).append(os.path.join(d, fname))
+            key = (os.path.normcase(os.path.abspath(d)), base.lower())
+            groups.setdefault(key, []).append(os.path.join(d, fname))
             display.setdefault(key, base)
 
-    anas: Dict[str, str] = {}
-    for d in ana_dirs:
-        for fname in os.listdir(d):
-            base, ext = os.path.splitext(fname)
-            if ext.lower() != ".ana" or base.lower().endswith("_pred"):
-                continue
-            anas.setdefault(base.lower(), os.path.join(d, fname))
-
     recs: List[Recording] = []
-    for key in sorted(signals):
-        paths = signals[key]
+    unmatched: List[str] = []
+    used: set = set()
+    for key in sorted(groups):
+        paths = groups[key]
         hourly = sorted((p for p in paths if hour_number(p) is not None), key=lambda p: (hour_number(p), p))
         chosen = hourly if hourly else sorted(paths)[:1]
-        ana = anas.get(key)
-        if require_ana and not ana:
+        ana = find_ana(chosen[0], cache)
+        if ana:
+            used.add(os.path.normcase(os.path.abspath(ana)))
+        elif require_ana:
+            unmatched.append(chosen[0])
             continue
         recs.append(Recording(name=display[key], signal_paths=chosen, ana_path=ana))
-    return recs
+
+    # disambiguate duplicate names from different folders
+    counts: Dict[str, int] = {}
+    for r in recs:
+        counts[r.name.lower()] = counts.get(r.name.lower(), 0) + 1
+    roots = [os.path.abspath(f) for f in folders if f and os.path.isdir(f)]
+    for r in recs:
+        if counts[r.name.lower()] > 1:
+            d = os.path.abspath(os.path.dirname(r.signal_paths[0]))
+            rel = next((os.path.relpath(d, rt) for rt in roots if d.startswith(rt)), os.path.basename(d))
+            r.name = f"{rel}/{r.name}" if rel not in (".", "") else r.name
+
+    for d in dirs:                      # also report .ANA files sitting in folders without signals
+        _ana_index(d, cache)
+    all_anas = set()
+    for (exact, _) in cache.values():
+        all_anas.update(os.path.normcase(os.path.abspath(p)) for p in exact.values())
+    unmatched_anas = sorted(p for p in all_anas if p not in used)
+    return DiscoveryReport(recs, unmatched, unmatched_anas, len(dirs))
+
+
+def discover_recordings(folders, require_ana: bool = True, recursive: bool = False) -> List[Recording]:
+    """Recordings in ``folders`` (a path or list of paths). See ``scan_recordings``."""
+    return scan_recordings(folders, recursive=recursive, require_ana=require_ana).recordings
 
 
 # ---------------------------------------------------------------------------
@@ -379,21 +568,22 @@ def discover_recordings(folder: str, require_ana: bool = True) -> List[Recording
 
 def points_to_dense(points: Sequence[AnnotationPoint], n_samples: int, fs: int = 100,
                     t0: float = 0.0) -> np.ndarray:
-    """Per-sample class labels (DiscoEPG order). Samples before the first row,
-    after the end marker, or under codes without a model class (e.g. E1e) are
-    ``IGNORE_LABEL``. Subphase rows (codes 9-11) are dropped so the preceding
-    waveform continues, as in DiscoEPG."""
+    """Per-sample class labels (DiscoEPG order) using the waveform registry's
+    training labels. Rows marked "continue" (pd subphases by default) are dropped
+    so the preceding waveform carries on, as in DiscoEPG. Samples before the first
+    row, after an end marker, or under ignored codes (e.g. E1e) are ``IGNORE_LABEL``."""
     dense = np.full(n_samples, IGNORE_LABEL, dtype=np.int64)
-    pts = [p for p in sorted(points, key=lambda q: q.time_sec) if p.code not in SUBPHASE_CODES]
+    pts = [p for p in sorted(points, key=lambda q: q.time_sec)
+           if p.is_end or label_rule(p.code) != LABEL_CONTINUE]
     for i, p in enumerate(pts):
-        if p.is_end:
-            break
+        if p.is_end:            # unlabelled until the next row (if any)
+            continue
         s = int(round((p.time_sec - t0) * fs))
         e_t = pts[i + 1].time_sec if i + 1 < len(pts) else t0 + n_samples / fs
         e = int(round((e_t - t0) * fs))
         s, e = max(0, s), min(n_samples, e)
         if e > s:
-            dense[s:e] = CODE_TO_CLASS.get(p.code, IGNORE_LABEL)
+            dense[s:e] = label_rule(p.code)
     return dense
 
 
@@ -449,13 +639,25 @@ class RuleViolation:
 
 def check_rules(points: Sequence[AnnotationPoint]) -> List[RuleViolation]:
     """Check an annotation against the DiscoEPG guidelines. Row indices refer to
-    ``points`` sorted by time. pd subphase rows (9, 10) count as part of pd."""
+    ``points`` sorted by time. Codes whose training label is "continue" (pd
+    subphases by default) count as part of the preceding waveform, and custom
+    codes mapped to a model class are checked as that class."""
     pts = sorted(points, key=lambda p: p.time_sec)
     out: List[RuleViolation] = []
     if not pts:
         return out
 
-    main = [(i, p.code) for i, p in enumerate(pts) if p.code not in (9, 10)]
+    def rule_code(code: int) -> Optional[int]:
+        if code in END_CODES:
+            return code
+        r = label_rule(code)
+        if r == LABEL_CONTINUE:
+            return None                       # part of the preceding waveform
+        if r >= 0:
+            return CLASS_TO_CODE[r]           # e.g. custom pathway A/B -> C
+        return code                           # ignored codes keep their own identity (E1e)
+
+    main = [(i, rc) for i, p in enumerate(pts) if (rc := rule_code(p.code)) is not None]
 
     def nxt(k: int) -> Optional[int]:
         return main[k + 1][1] if k + 1 < len(main) else None

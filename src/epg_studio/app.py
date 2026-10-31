@@ -11,7 +11,7 @@ import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QObject, QSettings, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QKeySequence
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDockWidget, QDoubleSpinBox, QFileDialog,
+    QListWidget, QAbstractItemView, QAbstractSpinBox, QToolButton, QButtonGroup, QApplication, QCheckBox, QComboBox, QDialog, QDockWidget, QDoubleSpinBox, QFileDialog,
     QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QScrollBar, QSizePolicy,
     QSpinBox, QSplitter, QStackedWidget, QTableView, QTabWidget, QToolBar, QVBoxLayout, QWidget,
@@ -21,17 +21,21 @@ from scipy import signal as sp_signal
 from . import disco, theme
 from .decoding import DecoderConfig
 from .epg_io import (
-    ANNOTATION_CODES, END_CODES, GUIDELINES, AnnotationPoint, check_rules, dense_to_points, discover_recordings,
+    Recording, scan_recordings, END_CODES, GUIDELINES, set_waveforms, waveforms, AnnotationPoint, check_rules, dense_to_points, discover_recordings,
     hour_number, hourly_sequence, merge_consecutive, points_to_dense, read_ana, read_signal_file,
     read_signal_files, waveform_color, waveform_name, write_ana,
 )
 from .metrics import evaluate
-from .widgets import AnnotationTableModel, MarkerLayer, SegmentBand, envelope
+from .widgets import AnnotationTableModel, MarkerLayer, SegmentBand, TimeDelegate, WaveformDelegate, TrainingMonitor, WheelGuard, add_step_buttons, envelope
 from .workers import TaskWorker
+from .settings_dialog import WaveformSettingsDialog, key_text, load_waveforms, save_waveforms
 
 APP_NAME = "EPG Studio"
 SPEC_MAX_SEC = 1800.0
 UNDO_LIMIT = 200
+# Fixed time windows (seconds) offered in the toolbar; None = whole recording
+X_WINDOWS = [(5, "5 s"), (10, "10 s"), (15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"),
+             (300, "5 min"), (600, "10 min"), (1800, "30 min"), (3600, "1 h"), (None, "Whole recording")]
 
 
 def _hline() -> QFrame:
@@ -60,6 +64,8 @@ class EPGStudio(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("NalamLab", "EPGStudio")
+        set_waveforms(load_waveforms(self.settings))
+        self._wave_actions: List[QAction] = []
         self.fs: int = int(self.settings.value("fs", 100))
         self.stitch: bool = self.settings.value("stitch", True, type=bool)
         self.insert_at_cursor: bool = self.settings.value("insert_at_cursor", True, type=bool)
@@ -79,6 +85,8 @@ class EPGStudio(QMainWindow):
         self.manual: List[AnnotationPoint] = []
         self.pred: List[AnnotationPoint] = []
         self.pred_label = ""
+        self.pred_path = ""        # file the predicted track was loaded from / saved to
+        self.pred_dirty = False    # predictions not yet saved
         self.ana_path = ""
         self.ana_encoding = "utf-8"
         self.ana_end_code = 12
@@ -108,8 +116,18 @@ class EPGStudio(QMainWindow):
         self._restore_window()
 
         self._spec_timer = QTimer(self, singleShot=True, interval=220, timeout=self.update_spectrogram)
+        app = QApplication.instance()
+        if app is not None and not getattr(app, "_epg_wheel_guard", None):
+            app._epg_wheel_guard = WheelGuard(app)
+            app.installEventFilter(app._epg_wheel_guard)
+        for sb in self.findChildren(QAbstractSpinBox):
+            sb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            sb.setKeyboardTracking(False)
+            if sb is self.y_span or not add_step_buttons(sb):
+                sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.PlusMinus)
         self.refresh_dataset_summary()
         self.refresh_models()
+        self._refresh_start_options()
         self._update_enabled()
 
     # ------------------------------------------------------------------ layout
@@ -242,6 +260,32 @@ class EPGStudio(QMainWindow):
         self.act_fit_y.setToolTip("Fit the voltage axis to the visible signal  (F)")
         tb.addAction(self.act_fit_y)
         tb.addSeparator()
+        tb.addWidget(QLabel("Window"))
+        self.xwin_combo = QComboBox()
+        for sec, label in X_WINDOWS:
+            self.xwin_combo.addItem(label, sec)
+        saved = self.settings.value("snap_window", 10)
+        try:
+            saved = None if saved in (None, "None", "") else float(saved)
+        except (TypeError, ValueError):
+            saved = 10.0
+        idx = next((i for i, (sec, _) in enumerate(X_WINDOWS) if sec == saved), 1)
+        self.xwin_combo.setCurrentIndex(idx)
+        self.xwin_combo.setToolTip("Time window to snap to. Press Snap (or W) to apply it.")
+        self.xwin_combo.currentIndexChanged.connect(
+            lambda _i: self.settings.setValue("snap_window", self.xwin_combo.currentData() or "None"))
+        self.xwin_combo.setMaximumWidth(150)
+        tb.addWidget(self.xwin_combo)
+        self.act_snap = QAction("Snap", self, shortcut=QKeySequence("W"),
+                                triggered=lambda: self.set_x_window(self.xwin_combo.currentData()))
+        self.act_snap.setToolTip("Snap the view to the selected window (W). Anchors on the cursor when it is on "
+                                 "screen. Page Up / Page Down then step one window at a time.")
+        tb.addAction(self.act_snap)
+        self.xwin_label = QLabel("")
+        self.xwin_label.setMinimumWidth(64)
+        self.xwin_label.setToolTip("Width of the current view")
+        tb.addWidget(self.xwin_label)
+        tb.addSeparator()
         tb.addWidget(QLabel("Tracks"))
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("Manual + predicted", "compare")
@@ -274,7 +318,7 @@ class EPGStudio(QMainWindow):
         m.addAction(self.act_save)
         m.addAction(QAction("Save .ANA as…", self, shortcut=QKeySequence("Ctrl+Shift+S"),
                             triggered=lambda: self.save_ana(ask=True)))
-        m.addAction(QAction("Save predicted .ANA as…", self, triggered=self.save_pred_ana))
+        m.addAction(QAction("Save predictions (_pred.ANA)…", self, triggered=self.save_pred_ana))
         m.addSeparator()
         m.addAction(QAction("Quit", self, shortcut=QKeySequence.StandardKey.Quit, triggered=self.close))
 
@@ -287,7 +331,9 @@ class EPGStudio(QMainWindow):
         for a in (self.act_undo, self.act_redo, self.act_delete):
             e.addAction(a)
         e.addSeparator()
-        e.addAction(QAction("Accept predictions into manual track", self, triggered=self.accept_predictions))
+        e.addAction(QAction("Copy all predictions to manual", self, triggered=lambda: self.copy_predictions_to_manual(False)))
+        e.addAction(QAction("Copy predictions in visible window to manual", self, shortcut=QKeySequence("Ctrl+Shift+V"),
+                            triggered=lambda: self.copy_predictions_to_manual(True)))
         e.addAction(QAction("Clear predicted track", self, triggered=self.clear_predictions))
         e.addAction(QAction("Clear manual track…", self, triggered=self.clear_manual))
         e.addSeparator()
@@ -298,7 +344,8 @@ class EPGStudio(QMainWindow):
         v.addAction(self.act_spec)
         v.addAction(self.dock.toggleViewAction())
         v.addSeparator()
-        for txt, key, fn in [("Pan left", "Left", lambda: self.pan(-0.5)), ("Pan right", "Right", lambda: self.pan(0.5)),
+        for txt, key, fn in [("Previous window", "PgUp", lambda: self.pan(-1.0)), ("Next window", "PgDown", lambda: self.pan(1.0)),
+                             ("Pan left", "Left", lambda: self.pan(-0.5)), ("Pan right", "Right", lambda: self.pan(0.5)),
                              ("Zoom in", "=", lambda: self.zoom(0.5)), ("Zoom out", "-", lambda: self.zoom(2.0)),
                              ("Previous marker", "Shift+Left", lambda: self.jump_marker(-1)),
                              ("Next marker", "Shift+Right", lambda: self.jump_marker(1))]:
@@ -322,14 +369,14 @@ class EPGStudio(QMainWindow):
                                   toggled=self._on_stitch)
         o.addAction(self.act_stitch)
         o.addAction(QAction("Sampling rate…", self, triggered=self.set_sampling_rate))
+        o.addSeparator()
+        o.addAction(QAction("Waveforms, keys and colours…", self, shortcut=QKeySequence("Ctrl+,"),
+                            triggered=self.edit_waveforms))
 
         h = mb.addMenu("&Help")
         h.addAction(QAction("Keyboard shortcuts", self, shortcut=QKeySequence("F1"), triggered=self.show_shortcuts))
 
-        for code in ANNOTATION_CODES:
-            a = QAction(f"Insert {waveform_name(code)}", self, shortcut=QKeySequence(str(code)))
-            a.triggered.connect(lambda _c=False, c=code: self.insert_marker(c))
-            self.addAction(a)
+        self._rebuild_wave_shortcuts()
         self.addActions([self.act_undo, self.act_redo, self.act_delete])
 
     def _build_dock(self):
@@ -357,64 +404,118 @@ class EPGStudio(QMainWindow):
         sa.setWidget(w)
         return sa
 
+    def _make_table(self, model: AnnotationTableModel, editable: bool) -> QTableView:
+        t = QTableView()
+        t.setModel(model)
+        t.setAlternatingRowColors(True)
+        t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        t.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        t.verticalHeader().setVisible(False)
+        t.verticalHeader().setDefaultSectionSize(22)
+        hh = t.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        for col in (0, 6):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        if editable:
+            t.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked |
+                              QAbstractItemView.EditTrigger.SelectedClicked |
+                              QAbstractItemView.EditTrigger.EditKeyPressed)
+            self._wave_delegate = WaveformDelegate(t)
+            self._time_delegate = TimeDelegate(t)
+            t.setItemDelegateForColumn(1, self._wave_delegate)
+            t.setItemDelegateForColumn(2, self._time_delegate)
+        else:
+            t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        return t
+
     def _annotate_tab(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        grid = QGridLayout()
-        grid.setSpacing(4)
-        for i, code in enumerate(ANNOTATION_CODES):
-            b = _button(f"{code}   {waveform_name(code)}", "wave", f"Insert {waveform_name(code)} at the cursor  (key {code})")
-            b.setStyleSheet(f"QPushButton {{ border-left: 4px solid {waveform_color(code)}; }}")
-            b.clicked.connect(lambda _c=False, c=code: self.insert_marker(c))
-            grid.addWidget(b, i // 4, i % 4)
-        lay.addLayout(grid)
+        self.wave_box = QWidget()
+        self.wave_grid = QGridLayout(self.wave_box)
+        self.wave_grid.setContentsMargins(0, 0, 0, 0)
+        self.wave_grid.setSpacing(4)
+        lay.addWidget(self.wave_box)
+        self._rebuild_wave_buttons()
 
-        self.table_model = AnnotationTableModel()
-        self.table = QTableView()
-        self.table.setModel(self.table_model)
-        self.table.setAlternatingRowColors(True)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(22)
-        hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for col in (0, 6):
-            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self.ann_tabs = QTabWidget()
+        self.ann_tabs.setDocumentMode(True)
+        self.ann_tabs.currentChanged.connect(self._on_ann_tab_changed)
+        lay.addWidget(self.ann_tabs, 1)
+
+        # ---- Manual track
+        mw = QWidget()
+        ml = QVBoxLayout(mw)
+        ml.setContentsMargins(0, 6, 0, 0)
+        ml.setSpacing(6)
+        self.manual_info = _muted("")
+        ml.addWidget(self.manual_info)
+        self.table_model = AnnotationTableModel("manual")
+        self.table_model.on_edit = self._on_table_edit
+        self.table = self._make_table(self.table_model, editable=True)
         self.table.selectionModel().currentRowChanged.connect(self._on_table_row)
-        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._table_menu)
-        lay.addWidget(self.table, 1)
-
+        ml.addWidget(self.table, 1)
         self.rules_label = QPushButton("")
         self.rules_label.setFlat(True)
         self.rules_label.setStyleSheet(f"text-align: left; color: {theme.WARNING}; border: none; padding: 2px;")
         self.rules_label.clicked.connect(self.show_rule_report)
-        lay.addWidget(self.rules_label)
-
-        row = QHBoxLayout()
+        ml.addWidget(self.rules_label)
+        r1 = QHBoxLayout()
         self.btn_undo = _button("Undo", tip="Ctrl+Z")
         self.btn_undo.clicked.connect(self.undo)
         self.btn_delete = _button("Delete", tip="Delete the selected marker (Del)")
         self.btn_delete.clicked.connect(self.delete_selected)
-        self.btn_accept = _button("Accept predictions", tip="Copy the predicted track into the manual track (undoable)")
-        self.btn_accept.clicked.connect(self.accept_predictions)
-        row.addWidget(self.btn_undo)
-        row.addWidget(self.btn_delete)
-        row.addWidget(self.btn_accept, 1)
-        lay.addLayout(row)
-
-        row2 = QHBoxLayout()
-        b_load = _button("Load .ANA…")
+        b_load = _button("Load…", tip="Load a manual .ANA file")
         b_load.clicked.connect(self.load_ana_dialog)
-        b_save = _button("Save .ANA", "primary", "Ctrl+S")
+        r1.addWidget(self.btn_undo); r1.addWidget(self.btn_delete); r1.addStretch(1); r1.addWidget(b_load)
+        ml.addLayout(r1)
+        r2 = QHBoxLayout()
+        b_save = _button("Save manual .ANA", "primary", "Ctrl+S")
         b_save.clicked.connect(self.save_ana)
-        row2.addWidget(b_load)
-        row2.addWidget(b_save, 1)
-        lay.addLayout(row2)
+        b_saveas = _button("Save as…", tip="Ctrl+Shift+S")
+        b_saveas.clicked.connect(lambda: self.save_ana(ask=True))
+        r2.addWidget(b_save, 1); r2.addWidget(b_saveas)
+        ml.addLayout(r2)
+        self.ann_tabs.addTab(mw, "Manual")
+
+        # ---- Predicted track
+        pw = QWidget()
+        pl = QVBoxLayout(pw)
+        pl.setContentsMargins(0, 6, 0, 0)
+        pl.setSpacing(6)
+        self.pred_info = _muted("")
+        pl.addWidget(self.pred_info)
+        self.pred_model = AnnotationTableModel("pred")
+        self.pred_table = self._make_table(self.pred_model, editable=False)
+        self.pred_table.selectionModel().currentRowChanged.connect(self._on_pred_table_row)
+        self.pred_table.customContextMenuRequested.connect(self._pred_table_menu)
+        pl.addWidget(self.pred_table, 1)
+        r3 = QHBoxLayout()
+        self.btn_copy_all = _button("Copy all to manual", "primary",
+                                    "Replace the manual track with the predictions over the predicted span, then "
+                                    "correct it in the Manual tab (Ctrl+Z undoes)")
+        self.btn_copy_all.clicked.connect(lambda: self.copy_predictions_to_manual(window_only=False))
+        self.btn_copy_view = _button("Copy visible window",
+                                     tip="Replace only the manual markers inside the time window on screen")
+        self.btn_copy_view.clicked.connect(lambda: self.copy_predictions_to_manual(window_only=True))
+        r3.addWidget(self.btn_copy_all, 1); r3.addWidget(self.btn_copy_view, 1)
+        pl.addLayout(r3)
+        r4 = QHBoxLayout()
+        self.btn_save_pred = _button("Save predictions", tip="Saved as <recording>_pred.ANA so it is never mistaken "
+                                                              "for a corrected annotation")
+        self.btn_save_pred.clicked.connect(self.save_pred_ana)
+        b_lp = _button("Load…", tip="Load a predicted .ANA file")
+        b_lp.clicked.connect(self.load_pred_dialog)
+        self.btn_clear_pred = _button("Clear")
+        self.btn_clear_pred.clicked.connect(self.clear_predictions)
+        r4.addWidget(self.btn_save_pred, 1); r4.addWidget(b_lp); r4.addWidget(self.btn_clear_pred)
+        pl.addLayout(r4)
+        self.ann_tabs.addTab(pw, "Predicted")
         return w
 
     def _train_tab(self) -> QWidget:
@@ -424,16 +525,49 @@ class EPGStudio(QMainWindow):
         lay.setSpacing(10)
 
         g = QGroupBox("Data")
+        self.data_group = g
         f = QFormLayout(g)
         f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        self.data_edit = QLineEdit(self.settings.value("train_dir", self.data_dir))
-        self.data_edit.editingFinished.connect(self.refresh_dataset_summary)
-        b = _button("Browse…")
-        b.clicked.connect(self.browse_data_dir)
-        r = QHBoxLayout(); r.addWidget(self.data_edit, 1); r.addWidget(b)
-        f.addRow("Recordings", r)
+        self.data_list = QListWidget()
+        self.data_list.setMaximumHeight(96)
+        self.data_list.setTextElideMode(Qt.TextElideMode.ElideLeft)
+        self.data_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.data_list.setSizeAdjustPolicy(QListWidget.SizeAdjustPolicy.AdjustIgnored)
+        self.data_list.setMinimumWidth(80)
+        self.data_list.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.data_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.data_list.setToolTip("Folders searched for recordings (.D0x/.A0x) with matching .ANA files")
+        import json as _json
+        try:
+            folders = _json.loads(self.settings.value("train_folders", "[]")) or []
+        except ValueError:
+            folders = []
+        if not folders:
+            folders = [self.settings.value("train_dir", self.data_dir)]
+        for d in folders:
+            if d:
+                self._add_folder_item(d)
+        f.addRow("Folders", self.data_list)
+        r = QHBoxLayout()
+        b_add = _button("Add folder…")
+        b_add.clicked.connect(self.browse_data_dir)
+        b_rm = _button("Remove")
+        b_rm.clicked.connect(self.remove_data_dirs)
+        self.data_recursive = QCheckBox("Include subfolders")
+        self.data_recursive.setChecked(self.settings.value("train_recursive", True, type=bool))
+        self.data_recursive.setToolTip("Search every folder below the listed ones. Annotations are matched next to the "
+                                       "recordings, in a sibling <folder>_ANA folder, or in an ANA subfolder.")
+        self.data_recursive.toggled.connect(self.refresh_dataset_summary)
+        r.addWidget(b_add); r.addWidget(b_rm); r.addStretch(1)
+        f.addRow("", r)
+        f.addRow("", self.data_recursive)
         self.data_summary = _muted("")
-        f.addRow("", self.data_summary)
+        self.data_details_btn = QPushButton("Show matched files…")
+        self.data_details_btn.setFlat(True)
+        self.data_details_btn.setStyleSheet(f"text-align: left; color: {theme.ACCENT}; border: none; padding: 0;")
+        self.data_details_btn.clicked.connect(self.show_dataset_details)
+        sv = QVBoxLayout(); sv.setSpacing(2); sv.addWidget(self.data_summary); sv.addWidget(self.data_details_btn)
+        f.addRow("", sv)
         self.models_edit = QLineEdit(self.models_dir)
         self.models_edit.editingFinished.connect(self._on_models_dir_edited)
         b2 = _button("Browse…")
@@ -449,8 +583,33 @@ class EPGStudio(QMainWindow):
         self.model_kind = QComboBox()
         self.model_kind.addItem("Context segmenter (recommended)", "segmenter")
         self.model_kind.addItem("DiscoEPG baseline (sliding windows)", "disco")
-        self.model_kind.currentIndexChanged.connect(lambda i: self.model_stack.setCurrentIndex(i))
+        self.model_kind.currentIndexChanged.connect(lambda i: (self.model_stack.setCurrentIndex(i),
+                                                               self._refresh_start_options()))
         v2.addWidget(self.model_kind)
+        sf = QFormLayout()
+        sf.setContentsMargins(0, 4, 0, 0)
+        self.start_mode = QComboBox()
+        self.start_mode.addItem("From scratch", "scratch")
+        self.start_mode.addItem("Fine-tune from a checkpoint", "finetune")
+        self.start_mode.addItem("Resume a stopped run", "resume")
+        self.start_mode.setToolTip("Fine-tune: new run that starts from a checkpoint's weights (any data).\n"
+                                   "Resume: continue a run where it stopped, with its own data, split and settings.")
+        self.start_mode.currentIndexChanged.connect(self._refresh_start_options)
+        sf.addRow("Start", self.start_mode)
+        rr = QHBoxLayout()
+        self.start_ckpt = QComboBox()
+        self.start_ckpt.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.start_ckpt.setMinimumContentsLength(10)
+        self.start_ckpt.currentIndexChanged.connect(self._on_start_ckpt_changed)
+        self.start_browse = _button("Browse…")
+        self.start_browse.clicked.connect(self._browse_start_ckpt)
+        rr.addWidget(self.start_ckpt, 1); rr.addWidget(self.start_browse)
+        self.start_ckpt_row = QWidget(); self.start_ckpt_row.setLayout(rr); rr.setContentsMargins(0, 0, 0, 0)
+        sf.addRow("Checkpoint", self.start_ckpt_row)
+        self._start_form = sf
+        self.start_info = _muted("")
+        sf.addRow(self.start_info)
+        v2.addLayout(sf)
         self.model_stack = QStackedWidget()
         self.model_stack.addWidget(self._segmenter_options())
         self.model_stack.addWidget(self._disco_options())
@@ -473,15 +632,8 @@ class EPGStudio(QMainWindow):
         self.train_status = _muted("Idle")
         lay.addWidget(self.train_status)
 
-        self.loss_plot = pg.PlotWidget()
-        theme.style_plot(self.loss_plot)
-        self.loss_plot.setMinimumHeight(170)
-        self.loss_plot.setLabel("bottom", "Epoch")
-        self.loss_plot.addLegend(offset=(-8, 8), labelTextColor=theme.MUTED)
-        self.curve_train = self.loss_plot.plot(pen=pg.mkPen(theme.ACCENT, width=2), name="train loss")
-        self.curve_val = self.loss_plot.plot(pen=pg.mkPen(theme.SUCCESS, width=2), symbol="o", symbolSize=5,
-                                             symbolBrush=theme.SUCCESS, name="validation")
-        lay.addWidget(self.loss_plot)
+        self.monitor = TrainingMonitor()
+        lay.addWidget(self.monitor)
         lay.addStretch(1)
         return w
 
@@ -667,7 +819,10 @@ class EPGStudio(QMainWindow):
         self.act_undo.setEnabled(bool(self.undo_stack))
         self.btn_undo.setEnabled(bool(self.undo_stack))
         self.act_redo.setEnabled(bool(self.redo_stack))
-        self.btn_accept.setEnabled(bool(self.pred))
+        for b in (self.btn_copy_all, self.btn_copy_view, self.btn_save_pred, self.btn_clear_pred):
+            b.setEnabled(bool(self.pred))
+        if hasattr(self, "ann_tabs"):
+            self._update_track_labels()
         self.btn_predict.setEnabled(has and self.model_combo.count() > 0 and not busy_pred)
         self.btn_batch.setEnabled(self.model_combo.count() > 0 and not busy_pred)
         self.btn_cancel.setEnabled(busy_pred)
@@ -725,9 +880,10 @@ class EPGStudio(QMainWindow):
         self.t0 = t0
         self.t = t0 + np.arange(len(v), dtype=np.float64) / self.fs
         self.t_end = float(self.t[-1]) + 1.0 / self.fs
-        self.pred, self.pred_label = [], ""
         if not same_recording:
+            self.pred, self.pred_label, self.pred_path, self.pred_dirty = [], "", "", False
             self._load_matching_ana(path)
+            self._load_matching_pred(paths[0])
             self.undo_stack.clear()
             self.redo_stack.clear()
             self.dirty = False
@@ -756,28 +912,46 @@ class EPGStudio(QMainWindow):
         self.plot.setFocus()
 
     def _load_matching_ana(self, path: str):
-        folder = os.path.dirname(path) or "."
-        base = os.path.splitext(os.path.basename(path))[0].lower()
-        candidates = [folder, folder.rstrip("/\\") + "_ANA", os.path.join(os.path.dirname(folder), os.path.basename(folder) + "_ANA")]
+        from .epg_io import find_ana
         self.ana_path = ""
-        for d in candidates:
-            if not os.path.isdir(d):
-                continue
-            for fname in os.listdir(d):
-                b, ext = os.path.splitext(fname)
-                if ext.lower() == ".ana" and b.lower() == base:
-                    try:
-                        ana = read_ana(os.path.join(d, fname))
-                    except Exception as exc:
-                        self.log(f"Could not read {fname}: {exc}")
-                        continue
-                    if ana.points:
-                        self.manual = ana.points
-                        self.ana_path = os.path.join(d, fname)
-                        self.ana_encoding, self.ana_end_code = ana.encoding, ana.end_code
-                        return
+        ana_path = find_ana(path)
+        if ana_path:
+            try:
+                ana = read_ana(ana_path)
+            except Exception as exc:
+                self.log(f"Could not read {os.path.basename(ana_path)}: {exc}")
+                ana = None
+            if ana is not None and ana.points:
+                self.manual = ana.points
+                self.ana_path = ana_path
+                self.ana_encoding, self.ana_end_code = ana.encoding, ana.end_code
+                return
         self.manual = [AnnotationPoint(1, round(self.t0, 2), float(self.v[0]) if len(self.v) else 0.0)]
         self.ana_encoding, self.ana_end_code = "utf-8", 12
+
+    def _load_matching_pred(self, signal_path: str):
+        """Load ``<recording>_pred.ANA`` (e.g. from batch prediction) into the predicted track."""
+        from .epg_io import _ana_dirs_for, match_key
+        base = os.path.splitext(os.path.basename(signal_path))[0]
+        target = match_key(base)
+        for d in _ana_dirs_for(os.path.dirname(signal_path) or "."):
+            if not os.path.isdir(d):
+                continue
+            for fname in sorted(os.listdir(d)):
+                b, ext = os.path.splitext(fname)
+                if ext.lower() != ".ana" or not b.lower().endswith("_pred"):
+                    continue
+                if match_key(b[:-5]) != target:
+                    continue
+                try:
+                    ana = read_ana(os.path.join(d, fname))
+                except Exception:
+                    continue
+                if ana.points:
+                    self.pred, self.pred_label = ana.points, fname
+                    self.pred_path, self.pred_dirty = os.path.join(d, fname), False
+                    self.log(f"Loaded existing predictions {fname}")
+                    return
 
     def load_ana_dialog(self):
         path, _ = QFileDialog.getOpenFileName(self, "Load annotation", self.data_dir, "Stylet+ annotation (*.ANA *.ana);;All files (*)")
@@ -807,8 +981,10 @@ class EPGStudio(QMainWindow):
             QMessageBox.critical(self, "Could not read .ANA", str(exc))
             return
         self.pred, self.pred_label = ana.points, os.path.basename(path)
+        self.pred_path, self.pred_dirty = path, False
         if self.view_mode == "manual":
             self.mode_combo.setCurrentIndex(0)
+        self.ann_tabs.setCurrentIndex(1)
         self.refresh_tracks()
 
     def _end_time(self) -> float:
@@ -836,15 +1012,40 @@ class EPGStudio(QMainWindow):
         self.refresh_dataset_summary()
         return True
 
-    def save_pred_ana(self):
+    @staticmethod
+    def _with_pred_suffix(path: str) -> str:
+        base, ext = os.path.splitext(path)
+        if not base.lower().endswith("_pred"):
+            base += "_pred"
+        return base + (ext if ext.lower() == ".ana" else ".ANA")
+
+    def save_pred_ana(self, ask: bool = True) -> bool:
+        """Save the predicted track. The file name always ends in ``_pred`` so an
+        uncorrected prediction is never confused with a checked annotation."""
         if not self.pred:
             QMessageBox.information(self, "No predictions", "Run a prediction or load a predicted .ANA first.")
-            return
+            return False
         base = os.path.splitext(self.hour_paths[0] if self.hour_paths else self.file_path)[0]
-        path, _ = QFileDialog.getSaveFileName(self, "Save predicted annotation", base + "_pred.ANA", "Stylet+ annotation (*.ANA)")
-        if path:
-            end = max([p.time_sec for p in self.pred if p.is_end] + [round(self.t_end, 2)])
+        path = self.pred_path or (base + "_pred.ANA")
+        if ask:
+            path, _ = QFileDialog.getSaveFileName(self, "Save predictions (file name ends in _pred)", path,
+                                                  "Stylet+ annotation (*.ANA)")
+            if not path:
+                return False
+        path = self._with_pred_suffix(path)
+        if self.ana_path and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(self.ana_path)):
+            QMessageBox.warning(self, "Choose another name", "That is the manual annotation file.")
+            return False
+        end = max([p.time_sec for p in self.pred if p.is_end] + [round(self.t_end, 2)])
+        try:
             write_ana(path, self.pred, end)
+        except Exception as exc:
+            QMessageBox.critical(self, "Could not save", str(exc))
+            return False
+        self.pred_path, self.pred_dirty = path, False
+        self.statusBar().showMessage(f"Saved predictions to {os.path.basename(path)}", 5000)
+        self._update_track_labels()
+        return True
 
     def _confirm_discard(self) -> bool:
         if not self.dirty:
@@ -891,7 +1092,35 @@ class EPGStudio(QMainWindow):
         self.region.blockSignals(False)
         self._after_view_change(lo, hi)
 
+    def set_x_window(self, sec: Optional[float]):
+        """Fixed-width time window, Stylet+ style. Anchors on the cursor when it is
+        visible (cursor 25% from the left), otherwise keeps the current left edge."""
+        if not self.has_signal():
+            return
+        if sec is None:
+            self.plot.setXRange(self.t0, self.t_end, padding=0)
+            return
+        w = min(float(sec), self.t_end - self.t0)
+        lo, hi = self.plot.viewRange()[0]
+        start = self.cursor_t - 0.25 * w if lo <= self.cursor_t <= hi else lo
+        start = float(np.clip(start, self.t0, max(self.t0, self.t_end - w)))
+        self.plot.setXRange(start, start + w, padding=0)
+
+    def _sync_xwin_buttons(self, lo: float, hi: float):
+        if not self.has_signal():
+            self.xwin_label.setText("")
+            return
+        w = hi - lo
+        if w < 120:
+            txt = f"{w:.1f} s"
+        elif w < 7200:
+            txt = f"{w / 60:.1f} min"
+        else:
+            txt = f"{w / 3600:.2f} h"
+        self.xwin_label.setText(f"view {txt}")
+
     def _after_view_change(self, lo: float, hi: float):
+        self._sync_xwin_buttons(lo, hi)
         if self.stitch and len(self.hour_paths) > 1:
             h = int(np.clip(((lo + hi) / 2 - self.t0) // 3600, 0, len(self.hour_paths) - 1))
             if h != self.hour_idx:
@@ -914,8 +1143,11 @@ class EPGStudio(QMainWindow):
 
     def pan(self, frac: float):
         lo, hi = self.plot.viewRange()[0]
-        d = (hi - lo) * frac
-        self.plot.setXRange(lo + d, hi + d, padding=0)
+        w = hi - lo
+        new_lo = lo + w * frac
+        if self.has_signal():
+            new_lo = float(np.clip(new_lo, self.t0, max(self.t0, self.t_end - w)))
+        self.plot.setXRange(new_lo, new_lo + w, padding=0)
 
     def zoom(self, factor: float):
         lo, hi = self.plot.viewRange()[0]
@@ -1101,11 +1333,14 @@ class EPGStudio(QMainWindow):
         show_rules = bool(n_issue) and len(self.manual) > 1
         self.rules_label.setText(f"{n_issue} annotation rule issue{'s' if n_issue != 1 else ''} — show" if show_rules else "")
         self.rules_label.setVisible(show_rules)
-        table_pts = self.pred if self.view_mode == "pred" else self.manual
-        self.table_model.set_data(table_pts, self.pred if self.view_mode != "pred" else [], end,
-                                  issues if self.view_mode != "pred" else {})
-        self.table.setColumnHidden(4, not self.pred or self.view_mode == "pred")
-        self.table.setColumnHidden(5, not self.pred or self.view_mode == "pred")
+        self.table_model.set_data(self.manual, self.pred, end, issues)
+        self.table.setColumnHidden(4, not self.pred)
+        self.table.setColumnHidden(5, not self.pred)
+        self.pred_model.set_data(self.pred, self.manual if len(self.manual) > 1 else [], end)
+        self.pred_table.setColumnHidden(4, len(self.manual) <= 1)
+        self.pred_table.setColumnHidden(5, len(self.manual) <= 1)
+        self.pred_table.setColumnHidden(6, True)
+        self._update_track_labels()
         self._update_cursor_status()
         self._update_enabled()
 
@@ -1162,7 +1397,7 @@ class EPGStudio(QMainWindow):
         mi = self.manual_markers.selected
         if 0 <= mi < len(self._marker_map):
             return self._marker_map[mi]
-        if self.view_mode != "pred":
+        if self.ann_tabs.currentIndex() == 0:
             row = self.table.currentIndex().row()
             if 0 <= row < len(self.manual):
                 return row
@@ -1208,7 +1443,7 @@ class EPGStudio(QMainWindow):
             self._select_table_row(self._marker_map[mi])
 
     def _select_table_row(self, row: int):
-        if self.view_mode == "pred" or not (0 <= row < self.table_model.rowCount()):
+        if not (0 <= row < self.table_model.rowCount()):
             return
         self.table.blockSignals(True)
         self.table.selectRow(row)
@@ -1217,20 +1452,84 @@ class EPGStudio(QMainWindow):
 
     def _on_table_row(self, current, _prev):
         row = current.row()
-        pts = self.pred if self.view_mode == "pred" else self.manual
-        if not (0 <= row < len(pts)):
+        if not (0 <= row < len(self.manual)):
             return
-        t = pts[row].time_sec
+        t = self.manual[row].time_sec
         self.center_on(t)
         self.set_cursor(t)
-        if self.view_mode != "pred" and row in self._marker_map:
+        if row in self._marker_map:
             self.manual_markers.set_selected(self._marker_map.index(row))
+
+    def _on_pred_table_row(self, current, _prev):
+        row = current.row()
+        if 0 <= row < len(self.pred):
+            t = self.pred[row].time_sec
+            self.center_on(t)
+            self.set_cursor(t)
+
+    def _on_table_edit(self, row: int, col: int, value) -> bool:
+        """Inline edits in the manual table: column 1 = waveform, column 2 = start time."""
+        if not (0 <= row < len(self.manual)) or self.manual[row].is_end:
+            return False
+        if col == 1:
+            code = int(value)
+            if code == self.manual[row].code:
+                return False
+            QTimer.singleShot(0, lambda: self._set_code(row, code))
+            return True
+        if col == 2:
+            try:
+                t = round(float(str(value).replace(",", ".")), 2)
+            except ValueError:
+                return False
+            if not (self.t0 <= t < self.t_end):
+                self.statusBar().showMessage(f"{t:.2f} s is outside the loaded recording "
+                                             f"({self.t0:.0f}–{self.t_end:.0f} s)", 5000)
+                return False
+            if any(abs(p.time_sec - t) < 0.005 for i, p in enumerate(self.manual) if i != row):
+                self.statusBar().showMessage(f"There is already a marker at {t:.2f} s", 5000)
+                return False
+            self._push_undo()
+            p = self.manual[row]
+            p.time_sec = t
+            p.voltage = float(self.v[int(np.clip(round((t - self.t0) * self.fs), 0, len(self.v) - 1))])
+            ends = [q for q in self.manual if q.is_end]
+            self.manual = merge_consecutive([q for q in self.manual if not q.is_end]) + ends
+            self._set_dirty(True)
+            QTimer.singleShot(0, lambda: (self.refresh_tracks(), self._select_manual_at(t), self.center_on(t),
+                                          self.set_cursor(t)))
+            return True
+        return False
+
+    def _on_ann_tab_changed(self, idx: int):
+        if idx == 1 and self.view_mode == "manual":
+            self.mode_combo.setCurrentIndex(0)      # make the predicted track visible on the plot
+
+    def _update_track_labels(self):
+        n_m = sum(1 for p in self.manual if not p.is_end)
+        n_p = sum(1 for p in self.pred if not p.is_end)
+        self.ann_tabs.setTabText(0, f"Manual ({n_m}){' •' if self.dirty else ''}")
+        self.ann_tabs.setTabText(1, f"Predicted ({n_p}){' •' if self.pred_dirty else ''}")
+        if self.ana_path:
+            m_txt = f"File: {os.path.basename(self.ana_path)}" + ("  ·  unsaved changes" if self.dirty else "  ·  saved")
+        else:
+            m_txt = "Not saved yet" + ("  ·  unsaved changes" if self.dirty else "")
+        self.manual_info.setText(m_txt + "  ·  double-click Start or Wave to edit")
+        if not self.pred:
+            p_txt = "No predictions. Run one from the Predict tab or load a _pred.ANA file."
+        else:
+            src = self.pred_label or "predictions"
+            where = (f"saved as {os.path.basename(self.pred_path)}" if self.pred_path and not self.pred_dirty
+                     else "not saved")
+            p_txt = f"Source: {src}  ·  {where}  ·  uncorrected"
+        self.pred_info.setText(p_txt)
 
     def _code_menu(self, menu: QMenu, idx: int):
         sub = menu.addMenu("Change to")
-        for code in ANNOTATION_CODES:
-            a = sub.addAction(f"{code}  {waveform_name(code)}")
-            a.triggered.connect(lambda _c=False, c=code, i=idx: self._set_code(i, c))
+        for w in waveforms():
+            k = key_text(w.key)
+            a = sub.addAction(f"{w.name}" + (f"\t{k}" if k else ""))
+            a.triggered.connect(lambda _c=False, c=w.code, i=idx: self._set_code(i, c))
         menu.addAction("Delete marker", lambda i=idx: (self.manual_markers.set_selected(-1), self._delete_index(i)))
 
     def _delete_index(self, idx: int):
@@ -1248,8 +1547,6 @@ class EPGStudio(QMainWindow):
         menu.exec(screen_pos)
 
     def _table_menu(self, pos):
-        if self.view_mode == "pred":
-            return
         row = self.table.indexAt(pos).row()
         if not (0 <= row < len(self.manual)) or self.manual[row].is_end:
             return
@@ -1257,24 +1554,76 @@ class EPGStudio(QMainWindow):
         self._code_menu(menu, row)
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
-    def accept_predictions(self):
-        if not self.pred:
+    def _pred_table_menu(self, pos):
+        menu = QMenu(self)
+        menu.addAction("Copy all predictions to manual", lambda: self.copy_predictions_to_manual(False))
+        menu.addAction("Copy predictions in visible window to manual", lambda: self.copy_predictions_to_manual(True))
+        menu.addSeparator()
+        menu.addAction("Save predictions…", self.save_pred_ana)
+        menu.exec(self.pred_table.viewport().mapToGlobal(pos))
+
+    @staticmethod
+    def _state_code_at(pts: List[AnnotationPoint], t: float) -> Optional[int]:
+        """Code active at time t (None before the first row or after an end marker)."""
+        code = None
+        for p in pts:
+            if p.time_sec > t + 1e-9:
+                break
+            code = None if p.is_end else p.code
+        return code
+
+    def copy_predictions_to_manual(self, window_only: bool = False):
+        """Replace manual markers with predictions over the predicted span (or only
+        the visible window) so they can be corrected. The joins are kept clean: the
+        predicted state starts exactly at the window start, and the manual state that
+        was there before resumes at the window end."""
+        if not self.pred or not self.has_signal():
             return
-        body = [p.copy() for p in self.pred if not p.is_end]
+        body = [p for p in self.pred if not p.is_end and self.t0 - 1e-6 <= p.time_sec < self.t_end]
         if not body:
+            QMessageBox.information(self, "No predictions here", "There are no predictions for the loaded part of the recording.")
             return
-        lo, hi = body[0].time_sec, self.t_end
+        if window_only:
+            lo, hi = self.plot.viewRange()[0]
+            lo, hi = round(max(lo, self.t0), 2), round(min(hi, self.t_end), 2)
+        else:
+            lo = body[0].time_sec
+            after = [p.time_sec for p in self.pred if p.is_end and p.time_sec > lo]
+            hi = round(min(after[0] if after else self.t_end, self.t_end), 2)
+        new = [p.copy() for p in self.pred if not p.is_end and lo <= p.time_sec < hi]
+        start_code = self._state_code_at(self.pred, lo)
+        if start_code is not None and not any(abs(p.time_sec - lo) < 1e-6 for p in new):
+            i = int(np.clip(round((lo - self.t0) * self.fs), 0, len(self.v) - 1))
+            new.insert(0, AnnotationPoint(start_code, lo, float(self.v[i])))
+        if not new:
+            QMessageBox.information(self, "No predictions here", "There are no predictions in the visible window.")
+            return
         self._push_undo()
-        keep = [p for p in self.manual if not p.is_end and (p.time_sec < lo or p.time_sec >= hi)]
+        resume_code = self._state_code_at(self.manual, hi)
+        keep = [p for p in self.manual if not p.is_end and (p.time_sec < lo - 1e-6 or p.time_sec >= hi - 1e-6)]
+        if hi < self.t_end - 1e-6 and resume_code is not None and not any(abs(p.time_sec - hi) < 1e-6 for p in keep):
+            i = int(np.clip(round((hi - self.t0) * self.fs), 0, len(self.v) - 1))
+            keep.append(AnnotationPoint(resume_code, hi, float(self.v[i])))
         ends = [p for p in self.manual if p.is_end]
-        self.manual = merge_consecutive(keep + body) + ends
+        self.manual = merge_consecutive(keep + new) + ends
         self._set_dirty(True)
-        self.mode_combo.setCurrentIndex(1)
+        if self.view_mode != "compare":
+            self.mode_combo.setCurrentIndex(0)     # keep predictions visible as a reference
+        self.ann_tabs.setCurrentIndex(0)
         self.refresh_tracks()
-        self.statusBar().showMessage(f"Copied {len(body)} predicted markers into the manual track (Ctrl+Z to undo)", 6000)
+        what = f"{lo:.1f}–{hi:.1f} s" if window_only else "the predicted span"
+        self.statusBar().showMessage(f"Copied {len(new)} predicted markers over {what} into the manual track — "
+                                     "drag them into place, then save (Ctrl+Z undoes)", 8000)
+
+    def accept_predictions(self):
+        self.copy_predictions_to_manual(window_only=False)
 
     def clear_predictions(self):
-        self.pred, self.pred_label = [], ""
+        if self.pred_dirty and self.pred and QMessageBox.question(
+                self, "Clear predictions", "These predictions have not been saved. Clear them anyway?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.pred, self.pred_label, self.pred_path, self.pred_dirty = [], "", "", False
         self.refresh_tracks()
 
     def clear_manual(self):
@@ -1304,6 +1653,64 @@ class EPGStudio(QMainWindow):
         self.center_on(self.manual[first].time_sec)
         self.set_cursor(self.manual[first].time_sec)
 
+    # ------------------------------------------------------------------ waveform settings
+    def _rebuild_wave_buttons(self):
+        while self.wave_grid.count():
+            item = self.wave_grid.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        shown = [w for w in waveforms() if w.button]
+        cols = 4 if len(shown) <= 12 else 5
+        for i, w in enumerate(shown):
+            k = key_text(w.key)
+            b = _button(f"{k}   {w.name}" if k else w.name, "wave",
+                        f"Insert {w.name} ({w.desc or 'code ' + str(w.code)}) at the cursor"
+                        + (f"  —  key {k}" if k else "") + f"\nStylet+ code {w.code}")
+            b.setStyleSheet(f"QPushButton {{ border-left: 4px solid {w.color}; }}")
+            b.clicked.connect(lambda _c=False, c=w.code: self.insert_marker(c))
+            self.wave_grid.addWidget(b, i // cols, i % cols)
+
+    def _rebuild_wave_shortcuts(self):
+        for a in self._wave_actions:
+            self.removeAction(a)
+            a.deleteLater()
+        self._wave_actions = []
+        for w in waveforms():
+            if not w.key:
+                continue
+            a = QAction(f"Insert {w.name}", self, shortcut=QKeySequence(w.key))
+            a.triggered.connect(lambda _c=False, c=w.code: self.insert_marker(c))
+            self.addAction(a)
+            self._wave_actions.append(a)
+
+    def _reserved_keys(self) -> dict:
+        out = {}
+        wave = set(id(a) for a in self._wave_actions)
+        for a in self.findChildren(QAction):
+            if id(a) in wave:
+                continue
+            for seq in a.shortcuts():
+                if not seq.isEmpty():
+                    out[seq.toString(QKeySequence.SequenceFormat.PortableText)] = a.text().replace("&", "")
+        return out
+
+    def edit_waveforms(self):
+        dlg = WaveformSettingsDialog(self, self._reserved_keys())
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        used = {p.code for p in self.manual + self.pred if not p.is_end}
+        removed = sorted(c for c in used if c not in {w.code for w in dlg.result_defs})
+        if removed:
+            QMessageBox.information(self, "Codes still in use",
+                                    "These codes are in the current annotation but no longer defined; they are kept "
+                                    f"as-is and shown in grey: {', '.join(map(str, removed))}")
+        set_waveforms(dlg.result_defs)
+        save_waveforms(self.settings, dlg.result_defs)
+        self._rebuild_wave_buttons()
+        self._rebuild_wave_shortcuts()
+        self.refresh_tracks()
+        self.statusBar().showMessage("Waveform settings saved", 4000)
+
     # ------------------------------------------------------------------ options
     def _on_insert_mode(self, at_cursor: bool):
         self.insert_at_cursor = at_cursor
@@ -1326,21 +1733,44 @@ class EPGStudio(QMainWindow):
                 self.open_recording(self.file_path, keep_annotations=True)
 
     def show_shortcuts(self):
-        rows = [("1 – 8", "Insert waveform marker (Stylet+ codes: 1 NP, 2 C, 3 E1e, 4 E1, 5 E2, 6 F, 7 G, 8 pd)"),
+        keyed = ", ".join(f"{key_text(w.key)} {w.name}" for w in waveforms() if w.key)
+        rows = [("Waveform keys", f"{keyed}  (change in Options → Waveforms, keys and colours)"),
                 ("Click", "Place the cursor"), ("Drag marker", "Move a transition"), ("Right-click marker", "Change code / delete"),
                 ("Del", "Delete selected marker"), ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
                 ("Wheel", "Zoom time"), ("Shift+wheel", "Pan voltage"), ("Ctrl+wheel", "Zoom voltage"),
-                ("← / →", "Pan half a window"), ("Shift+← / →", "Previous / next marker"), ("= / -", "Zoom in / out"),
-                ("F", "Fit voltage axis"), ("Ctrl+← / →", "Previous / next hour"), ("Ctrl+S", "Save .ANA")]
+                ("← / →", "Pan half a window"), ("Page Up / Down", "Previous / next full window"), ("Shift+← / →", "Previous / next marker"), ("= / -", "Zoom in / out"),
+                ("F", "Fit voltage axis"), ("W", "Snap to the selected time window"), ("Ctrl+← / →", "Previous / next hour"), ("Ctrl+S", "Save .ANA")]
         html = "<table cellspacing='6'>" + "".join(f"<tr><td><b>{k}</b></td><td>{v}</td></tr>" for k, v in rows) + "</table>"
         QMessageBox.information(self, "Keyboard shortcuts", html)
 
     # ------------------------------------------------------------------ training
+    def train_folders(self) -> List[str]:
+        return [self.data_list.item(i).text() for i in range(self.data_list.count())]
+
+    def _add_folder_item(self, d: str):
+        self.data_list.addItem(d)
+        self.data_list.item(self.data_list.count() - 1).setToolTip(d)
+
+    def _set_train_folders(self, folders: List[str]):
+        self.data_list.clear()
+        for d in folders:
+            self._add_folder_item(d)
+        self.refresh_dataset_summary()
+
     def browse_data_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "Folder with recordings and .ANA files", self.data_edit.text())
-        if d:
-            self.data_edit.setText(d)
+        start = self.train_folders()[-1] if self.train_folders() else self.data_dir
+        d = QFileDialog.getExistingDirectory(self, "Folder with recordings and .ANA files", start)
+        if d and d not in self.train_folders():
+            self._add_folder_item(d)
             self.refresh_dataset_summary()
+
+    def remove_data_dirs(self):
+        for item in self.data_list.selectedItems():
+            self.data_list.takeItem(self.data_list.row(item))
+        self.refresh_dataset_summary()
+
+    def _scan_training_data(self):
+        return scan_recordings(self.train_folders(), recursive=self.data_recursive.isChecked())
 
     def browse_models_dir(self):
         d = QFileDialog.getExistingDirectory(self, "Folder for trained models", self.models_edit.text())
@@ -1354,28 +1784,167 @@ class EPGStudio(QMainWindow):
         self.refresh_models()
 
     def refresh_dataset_summary(self):
-        folder = self.data_edit.text().strip()
-        self.settings.setValue("train_dir", folder)
-        recs = discover_recordings(folder)
-        if not recs:
-            self.data_summary.setText("No recordings with matching .ANA files found.")
+        import json as _json
+        self.settings.setValue("train_folders", _json.dumps(self.train_folders()))
+        self.settings.setValue("train_recursive", self.data_recursive.isChecked())
+        if not self.train_folders():
+            self.data_summary.setText("Add one or more folders that contain recordings and .ANA files.")
+            self.data_details_btn.setVisible(False)
+            self._last_scan = None
             return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            rep = self._scan_training_data()
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._last_scan = rep
         hours = 0.0
-        for r in recs:
+        for r in rep.recordings:
             try:
                 hours += sum(max(0, os.path.getsize(p) - 64) for p in r.signal_paths) / 4 / self.fs / 3600
             except OSError:
                 pass
-        names = ", ".join(r.name for r in recs[:3]) + (", …" if len(recs) > 3 else "")
-        self.data_summary.setText(f"{len(recs)} annotated recordings, ≈{hours:.1f} h  ({names})")
+        n_dirs = len({os.path.dirname(r.signal_paths[0]) for r in rep.recordings})
+        text = (f"{len(rep.recordings)} annotated recordings in {n_dirs} folder{'s' if n_dirs != 1 else ''}, ≈{hours:.1f} h"
+                if rep.recordings else f"No recordings with matching .ANA files ({rep.folders_scanned} folders searched).")
+        issues = []
+        if rep.unmatched_signals:
+            issues.append(f"{len(rep.unmatched_signals)} recording(s) without an .ANA")
+        if rep.unmatched_anas:
+            issues.append(f"{len(rep.unmatched_anas)} .ANA without a recording")
+        if issues:
+            text += f"<br><span style='color:{theme.WARNING}'>{' · '.join(issues)}</span>"
+        self.data_summary.setText(text)
+        self.data_summary.setTextFormat(Qt.TextFormat.RichText)
+        self.data_details_btn.setVisible(bool(rep.recordings or issues))
+
+    def show_dataset_details(self):
+        rep = getattr(self, "_last_scan", None) or self._scan_training_data()
+        lines = ["MATCHED"]
+        for r in rep.recordings:
+            hours = f"{len(r.signal_paths)} file{'s' if len(r.signal_paths) != 1 else ''}"
+            lines.append(f"  {r.name}  ({hours})\n      {os.path.dirname(r.signal_paths[0])}\n      -> {r.ana_path}")
+        if rep.unmatched_signals:
+            lines += ["", "RECORDINGS WITHOUT AN .ANA (skipped)"] + [f"  {p}" for p in rep.unmatched_signals]
+        if rep.unmatched_anas:
+            lines += ["", ".ANA FILES WITHOUT A RECORDING"] + [f"  {p}" for p in rep.unmatched_anas]
+        box = QMessageBox(self)
+        box.setWindowTitle("Training data")
+        box.setText(f"{len(rep.recordings)} recordings matched with annotations across {rep.folders_scanned} folders searched.")
+        box.setInformativeText("Annotations are matched by file name, ignoring a trailing underscore "
+                               "(Stylet+ sometimes saves rec_.ANA for rec.D01).")
+        box.setDetailedText("\n".join(lines))
+        box.exec()
+
+    # ---- start mode (scratch / fine-tune / resume)
+    def _refresh_start_options(self):
+        if not hasattr(self, "start_mode"):
+            return
+        kind = self.model_kind.currentData()
+        resume_item = self.start_mode.model().item(2)
+        resume_item.setEnabled(kind == "segmenter")
+        if kind != "segmenter" and self.start_mode.currentData() == "resume":
+            self.start_mode.setCurrentIndex(0)
+        mode = self.start_mode.currentData()
+        self._start_form.setRowVisible(self.start_ckpt_row, mode != "scratch")
+        self.start_info.setVisible(mode != "scratch")
+        from .inference import list_runs
+        current = self.start_ckpt.currentData()
+        self.start_ckpt.blockSignals(True)
+        self.start_ckpt.clear()
+        if mode != "scratch":
+            for info in list_runs(self.models_edit.text().strip()):
+                if info.kind != kind:
+                    continue
+                run_dir = os.path.dirname(info.path)
+                if mode == "resume" and not os.path.isfile(os.path.join(run_dir, "last_model.pt")):
+                    continue
+                self.start_ckpt.addItem(info.title, info.path)
+            for p in getattr(self, "_extra_start_ckpts", []):
+                if mode == "finetune":
+                    self.start_ckpt.addItem("File: " + os.path.basename(p), p)
+            i = self.start_ckpt.findData(current)
+            self.start_ckpt.setCurrentIndex(i if i >= 0 else 0)
+        self.start_ckpt.blockSignals(False)
+        locked = mode == "resume"
+        self.data_group.setEnabled(not locked)
+        for wdg in (self.seg_batch, self.seg_crop, self.seg_lr, self.seg_split, self.seg_val, self.seg_patience,
+                    self.seg_width, self.seg_rare, self.seg_seed):
+            wdg.setEnabled(not locked)
+        self.seg_width.setEnabled(mode == "scratch")
+        for wdg in (self.disco_arch, self.disco_method):
+            wdg.setEnabled(mode == "scratch")
+        self._on_start_ckpt_changed()
+
+    def _browse_start_ckpt(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Checkpoint to start from", self.models_dir,
+                                              "PyTorch checkpoint (*.pt *.pth);;All files (*)")
+        if path:
+            self._extra_start_ckpts = getattr(self, "_extra_start_ckpts", []) + [path]
+            if self.start_mode.currentData() == "resume":
+                self.start_mode.setCurrentIndex(1)
+            self._refresh_start_options()
+            self.start_ckpt.setCurrentIndex(self.start_ckpt.findData(path))
+
+    def _on_start_ckpt_changed(self, *_):
+        mode = self.start_mode.currentData()
+        path = self.start_ckpt.currentData()
+        if mode == "scratch":
+            self.start_info.setText("")
+            return
+        if not path:
+            self.start_info.setText("No suitable runs found in the models folder." +
+                                    (" Runs trained before this version can be fine-tuned but not resumed."
+                                     if mode == "resume" else ""))
+            return
+        run_dir = os.path.dirname(path)
+        if mode == "finetune":
+            self.start_info.setText("A new run starts from these weights and trains on the data above. "
+                                    "The architecture comes from the checkpoint; a lower learning rate "
+                                    "(e.g. 5e-4) is usually better for fine-tuning.")
+            return
+        done = 0
+        try:
+            with open(os.path.join(run_dir, "training_log.csv")) as f:
+                done = max(0, sum(1 for _ in f) - 1)
+            import json as _json
+            with open(os.path.join(run_dir, "training_config.json"), encoding="utf-8") as f:
+                planned = int(_json.load(f).get("train", {}).get("epochs", done))
+        except (OSError, ValueError):
+            planned = done
+        self.seg_epochs.setValue(max(planned, done + 1) if planned > done else done + 10)
+        self.start_info.setText(f"{done} epoch(s) done. Training continues in the same folder with the run's own "
+                                "recordings, split and settings, up to the epoch count above (you can raise it).")
 
     def start_training(self):
-        folder = self.data_edit.text().strip()
         out_dir = self.models_edit.text().strip() or self.models_dir
-        recs = discover_recordings(folder)
-        if not recs:
-            QMessageBox.warning(self, "No training data", f"No recordings with matching .ANA files were found in\n{folder}")
+        mode = self.start_mode.currentData()
+        ckpt = self.start_ckpt.currentData() if mode != "scratch" else None
+        if mode != "scratch" and not ckpt:
+            QMessageBox.warning(self, "No checkpoint", "Choose a checkpoint to start from.")
             return
+        meta = {"data_folders": self.train_folders(), "recursive": self.data_recursive.isChecked()}
+        if mode == "resume":
+            import json as _json
+            run_dir = os.path.dirname(ckpt)
+            try:
+                with open(os.path.join(run_dir, "training_config.json"), encoding="utf-8") as f:
+                    rcfg = _json.load(f)
+            except (OSError, ValueError) as exc:
+                QMessageBox.critical(self, "Cannot resume", f"Could not read the run settings:\n{exc}")
+                return
+            recs = [Recording.from_dict(d) for d in rcfg.get("recording_files", [])]
+            missing = [r.name for r in recs if not all(os.path.isfile(p) for p in r.signal_paths)]
+            if not recs or missing:
+                QMessageBox.critical(self, "Cannot resume", "The run's recordings could not be found"
+                                     + (f": {', '.join(missing[:5])}" if missing else "."))
+                return
+        else:
+            recs = self._scan_training_data().recordings
+            if not recs:
+                QMessageBox.warning(self, "No training data", "No recordings with matching .ANA files were found in "
+                                    "the listed folders. Use 'Show matched files…' to see what was found.")
+                return
         if self.fs != 100:
             QMessageBox.warning(self, "Sampling rate", "Models expect 100 Hz recordings.")
             return
@@ -1393,7 +1962,10 @@ class EPGStudio(QMainWindow):
 
             def job(task: TaskWorker):
                 return train_segmenter(recs, cfg, out_dir, name, progress=task.report, should_stop=task.stopped,
-                                       on_epoch=task.epoch, log=task.log)
+                                       on_epoch=task.epoch, log=task.log, on_batch=task.batch,
+                                       init_from=ckpt if mode == "finetune" else None,
+                                       resume_from=os.path.dirname(ckpt) if mode == "resume" else None, meta=meta)
+            n_epochs = cfg.epochs
         else:
             cfg = disco.DiscoConfig(arch=self.disco_arch.currentData(), method=self.disco_method.currentData(),
                                     n_epochs=self.disco_epochs.value(), lr=self.disco_lr.value(),
@@ -1402,16 +1974,24 @@ class EPGStudio(QMainWindow):
                                     scope=self.disco_scope.value())
 
             def job(task: TaskWorker):
+                best = {"loss": float("inf"), "epoch": 0}
+
                 def on_epoch(r):
-                    task.epoch({"epoch": r["epoch"], "train_loss": r["train_loss"], "score": r["val_acc"]})
+                    if r["val_loss"] < best["loss"]:
+                        best.update(loss=r["val_loss"], epoch=r["epoch"])
+                    task.epoch({"epoch": r["epoch"], "train_loss": r["train_loss"], "val_loss": r["val_loss"],
+                                "best_epoch": best["epoch"], "val_acc": r["val_acc"]})
                 return disco.train_disco_run(recs, cfg, out_dir, name, progress=task.report, should_stop=task.stopped,
-                                             on_epoch=on_epoch, log=task.log)
+                                             on_epoch=on_epoch, log=task.log, on_batch=task.batch,
+                                             init_from=ckpt if mode == "finetune" else None, meta=meta)
+            n_epochs = cfg.n_epochs
 
         self._train_history = []
-        self.curve_train.setData([], [])
-        self.curve_val.setData([], [])
-        self.log(f"Training {self.model_kind.currentText()} on {len(recs)} recordings…")
-        w = TaskWorker(job, "train", self)
+        self.monitor.reset(n_epochs, f"{self.model_kind.currentText().split(' (')[0]} — preparing data…")
+        verb = {"scratch": "Training", "finetune": "Fine-tuning", "resume": "Resuming"}[mode]
+        self.log(f"{verb} {self.model_kind.currentText().split(' (')[0]} on {len(recs)} recordings…")
+        w = TaskWorker(job, "train", self, keep_result_on_stop=True)
+        w.batch_done.connect(self.monitor.add_batch)
         w.progress.connect(lambda m, f: (self.train_status.setText(m), self.train_progress.setValue(int(f * 1000))))
         w.message.connect(self.log)
         w.epoch_done.connect(self._on_train_epoch)
@@ -1433,16 +2013,20 @@ class EPGStudio(QMainWindow):
 
     def _on_train_epoch(self, row: dict):
         self._train_history.append(row)
-        ep = [r["epoch"] for r in self._train_history]
-        self.curve_train.setData(ep, [r["train_loss"] for r in self._train_history])
-        self.curve_val.setData(ep, [r["score"] for r in self._train_history])
+        if "val_overlap" in row:
+            summary = (f"validation overlap {row['val_overlap'] * 100:.1f}%   ·   macro F1 {row['val_macro_f1'] * 100:.1f}%"
+                       f"   ·   event F1@0.5 {row['val_event_f1_50'] * 100:.1f}%")
+        else:
+            summary = f"validation window accuracy {row.get('val_acc', 0) * 100:.1f}%"
+        self.monitor.add_epoch(row["epoch"], row["train_loss"], row.get("val_loss"), row.get("best_epoch"), summary)
 
     def _on_train_done(self, result):
         path, summary = result
         self.train_progress.setValue(1000)
+        stopped = getattr(self, "_train_worker", None) is not None and self._train_worker.stopped()
         vm = summary.get("val_metrics") or {}
         if vm:
-            msg = (f"Done — best epoch {summary.get('best_epoch')}: val overlap {vm.get('overlap_rate', 0) * 100:.1f}%, "
+            msg = (f"{'Stopped' if stopped else 'Done'} — best epoch {summary.get('best_epoch')}: val overlap {vm.get('overlap_rate', 0) * 100:.1f}%, "
                    f"macro F1 {vm.get('macro_f1', 0) * 100:.1f}%, event F1@50 {vm.get('event_f1_50', 0) * 100:.1f}%")
         else:
             ts = summary.get("test_score", {})
@@ -1450,6 +2034,7 @@ class EPGStudio(QMainWindow):
         self.train_status.setText(msg)
         self.log(msg + f"\nSaved to {summary.get('run_dir')}")
         self.refresh_models(select=path)
+        self._refresh_start_options()
 
     # ------------------------------------------------------------------ prediction
     def refresh_models(self, select: Optional[str] = None):
@@ -1548,8 +2133,24 @@ class EPGStudio(QMainWindow):
         self._pred_worker = w
         self._start_worker(w)
 
+    def _merge_predictions(self, new: List[AnnotationPoint], lo: float, hi: float) -> List[AnnotationPoint]:
+        """Replace predictions inside [lo, hi) and keep those made on other hours.
+        End markers delimit predicted stretches, so unpredicted hours stay blank."""
+        keep = [p for p in self.pred if p.time_sec < lo - 1e-6 or p.time_sec > hi + 1e-6]
+        merged = sorted(keep + list(new), key=lambda p: (p.time_sec, p.is_end))
+        out: List[AnnotationPoint] = []
+        for p in merged:
+            if out and abs(out[-1].time_sec - p.time_sec) < 1e-6:
+                if out[-1].is_end and not p.is_end:   # stretch ends exactly where the next begins
+                    out[-1] = p
+                continue
+            out.append(p)
+        return out
+
     def _on_predicted(self, dense: np.ndarray, label: str, voltage: np.ndarray, t0: float):
-        self.pred = dense_to_points(dense, voltage, fs=self.fs, t0=t0)
+        new = dense_to_points(dense, voltage, fs=self.fs, t0=t0)
+        self.pred = self._merge_predictions(new, t0, t0 + len(voltage) / self.fs)
+        self.pred_dirty = True
         self.pred_label = label
         self.pred_progress.setValue(1000)
         n = len(self.pred) - 1
@@ -1569,10 +2170,10 @@ class EPGStudio(QMainWindow):
         path = self.model_combo.currentData()
         if not path:
             return
-        folder = QFileDialog.getExistingDirectory(self, "Folder of recordings to predict", self.data_dir)
+        folder = QFileDialog.getExistingDirectory(self, "Folder of recordings to predict (subfolders included)", self.data_dir)
         if not folder:
             return
-        recs = discover_recordings(folder, require_ana=False)
+        recs = discover_recordings(folder, require_ana=False, recursive=True)
         if not recs:
             QMessageBox.information(self, "No recordings", "No EPG recordings were found in that folder.")
             return

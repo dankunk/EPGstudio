@@ -6,6 +6,7 @@ from typing import List, Optional, Sequence
 import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtWidgets import QStyledItemDelegate
 from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen
 
 from .epg_io import END_CODES, AnnotationPoint, waveform_color, waveform_name
@@ -64,8 +65,8 @@ class SegmentBand(_ViewLayer):
         pts = sorted(points, key=lambda p: p.time_sec)
         starts, ends, cols = [], [], []
         for i, p in enumerate(pts):
-            if p.code in END_CODES:
-                break
+            if p.code in END_CODES:      # end markers close a stretch; a later row may start another
+                continue
             e = pts[i + 1].time_sec if i + 1 < len(pts) else t_end
             if e > p.time_sec:
                 starts.append(p.time_sec); ends.append(e)
@@ -268,22 +269,31 @@ class MarkerLayer(_ViewLayer):
 
 
 class AnnotationTableModel(QAbstractTableModel):
-    HEADERS = ["Code", "Wave", "Start (s)", "Dur (s)", "Pred", "Δt (s)", "!"]
-    TIPS = ["Stylet+ code", "Waveform", "Transition time (click a row to jump there)", "Bout duration",
-            "Predicted waveform at the middle of this bout", "Distance to the nearest predicted transition",
-            "Annotation rule issue (hover for details)"]
+    """Table of annotation rows. ``kind="manual"`` rows are editable (start time
+    and waveform) and compared against predictions; ``kind="pred"`` rows are
+    read-only and compared against the manual track."""
 
-    def __init__(self):
+    def __init__(self, kind: str = "manual"):
         super().__init__()
+        self.kind = kind
+        other = "Pred" if kind == "manual" else "Manual"
+        self.HEADERS = ["Code", "Wave", "Start (s)", "Dur (s)", other, "Δt (s)", "!"]
+        self.TIPS = ["Stylet+ code",
+                     "Waveform" + (" (double-click to change)" if kind == "manual" else ""),
+                     "Transition time" + (" — double-click to type a new time" if kind == "manual" else ""),
+                     "Bout duration",
+                     f"{'Predicted' if kind == 'manual' else 'Manual'} waveform at the middle of this bout",
+                     f"Distance to the nearest {'predicted' if kind == 'manual' else 'manual'} transition",
+                     "Annotation rule issue (hover for details)"]
         self.points: List[AnnotationPoint] = []
         self.durations = np.zeros(0)
-        self.pred_names: List[str] = []
-        self.pred_codes: List[int] = []
-        self.pred_delta = np.zeros(0)
+        self.other_names: List[str] = []
+        self.other_codes: List[int] = []
+        self.other_delta = np.zeros(0)
         self.issues: dict = {}
-        self.show_pred = True
+        self.on_edit = None      # callable(row, column, value) -> bool
 
-    def set_data(self, points: Sequence[AnnotationPoint], pred: Sequence[AnnotationPoint], t_end: float,
+    def set_data(self, points: Sequence[AnnotationPoint], other: Sequence[AnnotationPoint], t_end: float,
                  issues: Optional[dict] = None):
         self.beginResetModel()
         self.points = list(points)
@@ -291,24 +301,24 @@ class AnnotationTableModel(QAbstractTableModel):
         nxt = np.append(times[1:], t_end) if len(times) else times
         self.durations = np.maximum(0.0, nxt - times)
         self.issues = issues or {}
-        self.pred_names, self.pred_codes = [], []
-        self.pred_delta = np.full(len(times), np.nan)
-        pp = [q for q in sorted(pred, key=lambda q: q.time_sec)]
+        self.other_names, self.other_codes = [], []
+        self.other_delta = np.full(len(times), np.nan)
+        pp = sorted(other, key=lambda q: q.time_sec)
         if pp and len(times):
             pt = np.array([q.time_sec for q in pp])
             body = np.array([q.time_sec for q in pp if q.code not in END_CODES])
-            mids = times + self.durations / 2.0
-            idx = np.searchsorted(pt, mids, side="right") - 1
+            idx = np.searchsorted(pt, times + self.durations / 2.0, side="right") - 1
             for i in idx:
-                c = pp[i].code if i >= 0 else -1
-                self.pred_codes.append(c)
-                self.pred_names.append(waveform_name(c) if c >= 0 else "")
+                c = pp[i].code if i >= 0 and pp[i].code not in END_CODES else -1
+                self.other_codes.append(c)
+                self.other_names.append(waveform_name(c) if c >= 0 else "")
             if len(body):
-                k = np.clip(np.searchsorted(body, times), 1, len(body)) if len(body) > 1 else np.zeros(len(times), int)
                 if len(body) > 1:
-                    self.pred_delta = np.minimum(np.abs(times - body[k - 1]), np.abs(times - body[np.minimum(k, len(body) - 1)]))
+                    k = np.clip(np.searchsorted(body, times), 1, len(body))
+                    self.other_delta = np.minimum(np.abs(times - body[k - 1]),
+                                                  np.abs(times - body[np.minimum(k, len(body) - 1)]))
                 else:
-                    self.pred_delta = np.abs(times - body[0])
+                    self.other_delta = np.abs(times - body[0])
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -324,11 +334,28 @@ class AnnotationTableModel(QAbstractTableModel):
             return self.TIPS[section]
         return None
 
+    def flags(self, index):
+        f = super().flags(index)
+        if (self.kind == "manual" and index.isValid() and index.column() in (1, 2)
+                and not self.points[index.row()].is_end):
+            f |= Qt.ItemFlag.ItemIsEditable
+        return f
+
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
+        if role != Qt.ItemDataRole.EditRole or not index.isValid() or self.on_edit is None:
+            return False
+        return bool(self.on_edit(index.row(), index.column(), value))
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
         r, c = index.row(), index.column()
         p = self.points[r]
+        if role == Qt.ItemDataRole.EditRole:
+            if c == 1:
+                return p.code
+            if c == 2:
+                return f"{p.time_sec:.2f}"
         if role == Qt.ItemDataRole.DisplayRole:
             if c == 0:
                 return str(p.code)
@@ -339,25 +366,288 @@ class AnnotationTableModel(QAbstractTableModel):
             if c == 3:
                 return "" if p.code in END_CODES else f"{self.durations[r]:.2f}"
             if c == 4:
-                return self.pred_names[r] if r < len(self.pred_names) else ""
+                return self.other_names[r] if r < len(self.other_names) else ""
             if c == 5:
-                d = self.pred_delta[r] if r < len(self.pred_delta) else np.nan
+                d = self.other_delta[r] if r < len(self.other_delta) else np.nan
                 return "" if not np.isfinite(d) else f"{d:.2f}"
             if c == 6:
                 return "!" if r in self.issues else ""
         if role == Qt.ItemDataRole.BackgroundRole:
             if c == 1:
                 return QBrush(QColor(waveform_color(p.code)))
-            if c == 4 and r < len(self.pred_codes) and self.pred_codes[r] >= 0:
-                col = QColor(waveform_color(self.pred_codes[r]))
+            if c == 4 and r < len(self.other_codes) and self.other_codes[r] >= 0:
+                col = QColor(waveform_color(self.other_codes[r]))
                 col.setAlpha(170)
                 return QBrush(col)
             if c == 6 and r in self.issues:
                 return QBrush(QColor(theme.WARNING))
         if role == Qt.ItemDataRole.ForegroundRole and c in (1, 4, 6):
             return QBrush(QColor("#101010"))
-        if role == Qt.ItemDataRole.ToolTipRole and r in self.issues:
-            return "\n".join(self.issues[r])
+        if role == Qt.ItemDataRole.FontRole and c == 2 and self.kind == "manual":
+            f = QFont()
+            f.setUnderline(False)
+            return f
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if r in self.issues:
+                return "\n".join(self.issues[r])
+            if self.kind == "manual" and c in (1, 2) and not p.is_end:
+                return "Double-click to edit"
         if role == Qt.ItemDataRole.TextAlignmentRole and c in (0, 2, 3, 5, 6):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter) if c in (2, 3, 5) else int(Qt.AlignmentFlag.AlignCenter)
         return None
+
+
+class WaveformDelegate(QStyledItemDelegate):
+    """Drop-down editor listing the configured waveforms."""
+
+    def createEditor(self, parent, option, index):
+        from .epg_io import waveforms
+        cb = QComboBox(parent)
+        for w in waveforms():
+            cb.addItem(f"{w.name}  ({w.code})", w.code)
+        return cb
+
+    def setEditorData(self, editor, index):
+        i = editor.findData(index.data(Qt.ItemDataRole.EditRole))
+        editor.setCurrentIndex(max(0, i))
+        editor.showPopup()
+
+    def setModelData(self, editor, model, index):
+        model.setData(index, editor.currentData(), Qt.ItemDataRole.EditRole)
+
+
+class TimeDelegate(QStyledItemDelegate):
+    """Line editor for start times (seconds, two decimals)."""
+
+    def createEditor(self, parent, option, index):
+        from PyQt6.QtGui import QDoubleValidator
+        from PyQt6.QtWidgets import QLineEdit
+        ed = QLineEdit(parent)
+        v = QDoubleValidator(0.0, 1e7, 2, ed)
+        v.setNotation(QDoubleValidator.Notation.StandardNotation)
+        ed.setValidator(v)
+        ed.setAlignment(Qt.AlignmentFlag.AlignRight)
+        return ed
+
+    def setEditorData(self, editor, index):
+        editor.setText(index.data(Qt.ItemDataRole.EditRole))
+        editor.selectAll()
+
+    def setModelData(self, editor, model, index):
+        txt = editor.text().strip().replace(",", ".")
+        if txt:
+            model.setData(index, txt, Qt.ItemDataRole.EditRole)
+
+
+# ---------------------------------------------------------------------------
+# Wheel handling: never let the mouse wheel edit values or zoom static plots
+# ---------------------------------------------------------------------------
+
+def _scroll_ancestor(w):
+    from PyQt6.QtWidgets import QScrollArea
+    p = w.parentWidget() if w is not None else None
+    while p is not None:
+        if isinstance(p, QScrollArea):
+            return p
+        p = p.parentWidget()
+    return None
+
+
+def forward_wheel(widget, ev) -> bool:
+    """Send a wheel event to the scroll area containing ``widget`` (if any)."""
+    from PyQt6.QtWidgets import QApplication
+    sa = _scroll_ancestor(widget)
+    if sa is not None:
+        QApplication.sendEvent(sa.verticalScrollBar(), ev)
+    return True
+
+
+from PyQt6.QtCore import QEvent, QObject  # noqa: E402
+from PyQt6.QtWidgets import QAbstractSpinBox, QComboBox, QLabel, QVBoxLayout, QWidget  # noqa: E402
+
+
+class WheelGuard(QObject):
+    """Application-wide filter: the mouse wheel over a number box or drop-down
+    scrolls the surrounding panel instead of changing the value. Values change
+    only by typing, the +/- buttons, or the arrow keys."""
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.Wheel:
+            target = obj
+            if not isinstance(target, (QAbstractSpinBox, QComboBox)) and isinstance(obj, QWidget):
+                parent = obj.parentWidget()
+                if isinstance(parent, (QAbstractSpinBox, QComboBox)):
+                    target = parent
+            if isinstance(target, (QAbstractSpinBox, QComboBox)):
+                return forward_wheel(target, ev)
+        return False
+
+
+def add_step_buttons(sb: QAbstractSpinBox) -> bool:
+    """Put explicit − / + buttons either side of a spin box (held = auto-repeat).
+    The spin box is swapped for the container in whatever layout holds it."""
+    from PyQt6.QtWidgets import QHBoxLayout, QSizePolicy, QToolButton
+    parent = sb.parentWidget()
+    lay = parent.layout() if parent is not None else None
+    if lay is None:
+        return False
+    box = QWidget(parent)
+    h = QHBoxLayout(box)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(2)
+    if lay.replaceWidget(sb, box) is None:
+        box.deleteLater()
+        return False
+    # NoButtons collapses the text field under a stylesheet (Qt quirk), so the
+    # built-in arrows are kept and styled to zero width instead (see theme.py).
+    sb.setProperty("stepper", True)
+    sb.style().unpolish(sb)
+    sb.style().polish(sb)
+    sb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    sb.setMinimumWidth(56)
+    for text, step in (("−", -1), ("+", 1)):
+        b = QToolButton(box)
+        b.setText(text)
+        b.setAutoRepeat(True)
+        b.setAutoRepeatDelay(350)
+        b.setAutoRepeatInterval(60)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        b.setFixedWidth(22)
+        b.setToolTip("Decrease" if step < 0 else "Increase")
+        b.setProperty("role", "step")
+        b.clicked.connect(lambda _c=False, st=step: (sb.stepBy(st), sb.editingFinished.emit()))
+        if step < 0:
+            h.addWidget(b)
+            h.addWidget(sb, 1)
+        else:
+            h.addWidget(b)
+    return True
+
+
+class _PassWheel(QObject):
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.Wheel:
+            return forward_wheel(self.owner, ev)
+        return False
+
+
+class LogAxis(pg.AxisItem):
+    """Log-scale axis labelled at 1-2-5 steps (…, 0.05, 0.1, 0.2, 0.5, 1, 2, …)
+    instead of pyqtgraph's default of labelling every minor tick."""
+
+    def tickValues(self, minVal, maxVal, size):
+        if not self.logMode:
+            return super().tickValues(minVal, maxVal, size)
+        import math
+        lo, hi = min(minVal, maxVal), max(minVal, maxVal)
+        for steps in ((1, 2, 5), (1, 1.5, 2, 3, 5, 7), (1,)):
+            vals = [d + math.log10(k) for d in range(math.floor(lo) - 1, math.ceil(hi) + 1) for k in steps
+                    if lo <= d + math.log10(k) <= hi]
+            if steps == (1, 2, 5) and len(vals) < 3:
+                continue          # narrow range: use finer steps
+            if steps != (1,) and len(vals) > 9:
+                continue          # wide range: decades only
+            break
+        return [(1.0, vals)]
+
+    def tickStrings(self, values, scale, spacing):
+        if not self.logMode:
+            return super().tickStrings(values, scale, spacing)
+        out = []
+        for v in values:
+            x = 10 ** v
+            out.append(f"{x:.4g}" if x < 1 else f"{x:g}")
+        return out
+
+
+class TrainingMonitor(QWidget):
+    """Live training curves in the style of SLEAP / TensorBoard: a per-batch
+    training loss trace plus per-epoch training and validation loss on a log
+    axis, with the best epoch starred. The plot is display-only: it does not
+    pan or zoom, and the mouse wheel scrolls the surrounding panel."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.header = QLabel("No training run yet")
+        self.header.setWordWrap(True)
+        theme.set_role(self.header, "muted")
+        lay.addWidget(self.header)
+        self.plot = pg.PlotWidget(axisItems={"left": LogAxis("left")})
+        theme.style_plot(self.plot)
+        self.plot.setMouseEnabled(x=False, y=False)
+        self.plot.setMenuEnabled(False)
+        self.plot.hideButtons()
+        self.plot.getPlotItem().getViewBox().setMouseEnabled(False, False)
+        self.plot.setLogMode(y=True)
+        self.plot.setLabel("bottom", "Epoch")
+        self.plot.setLabel("left", "Loss (log scale)")
+        self.plot.setMinimumHeight(220)
+        self.plot.getPlotItem().showGrid(x=True, y=True, alpha=0.15)
+        self.plot.addLegend(offset=(-8, 8), labelTextColor=theme.MUTED, brush=pg.mkBrush(16, 20, 26, 200))
+        self.batch_curve = self.plot.plot(pen=pg.mkPen(QColor(79, 163, 224, 110), width=1), name="train (batches)")
+        self.train_curve = self.plot.plot(pen=pg.mkPen(theme.ACCENT, width=2), symbol="o", symbolSize=6,
+                                          symbolBrush=theme.ACCENT, symbolPen=None, name="train")
+        self.val_curve = self.plot.plot(pen=pg.mkPen("#e8954f", width=2), symbol="o", symbolSize=6,
+                                        symbolBrush="#e8954f", symbolPen=None, name="validation")
+        self.best = self.plot.plot(pen=None, symbol="star", symbolSize=15, symbolBrush="#f2d15c",
+                                   symbolPen=pg.mkPen("#101010"), name="best")
+        self._filter = _PassWheel(self)
+        self.plot.viewport().installEventFilter(self._filter)
+        self.plot.installEventFilter(self._filter)
+        lay.addWidget(self.plot)
+        self.reset()
+
+    def reset(self, total_epochs: int = 0, title: str = ""):
+        self.total = total_epochs
+        self.bx, self.by = [], []
+        self.ex, self.etrain, self.eval = [], [], []
+        for c in (self.batch_curve, self.train_curve, self.val_curve, self.best):
+            c.setData([], [])
+        self.header.setText(title or "No training run yet")
+        self.plot.setXRange(0, max(1, total_epochs), padding=0.02)
+        self.plot.setYRange(-1.3, 0.5, padding=0)    # 0.05 - 3 on the log axis until data arrives
+
+    def add_batch(self, epoch_frac: float, loss: float):
+        if loss <= 0 or not np.isfinite(loss):
+            return
+        self.bx.append(epoch_frac)
+        self.by.append(loss)
+        self.batch_curve.setData(self.bx, self.by)
+        self._autorange()
+
+    def add_epoch(self, epoch: int, train_loss: float, val_loss: Optional[float], best_epoch: Optional[int],
+                  summary: str = ""):
+        self.ex.append(epoch)
+        self.etrain.append(max(train_loss, 1e-6))
+        self.eval.append(max(val_loss, 1e-6) if val_loss is not None and np.isfinite(val_loss) else np.nan)
+        self.train_curve.setData(self.ex, self.etrain)
+        vx = [x for x, v in zip(self.ex, self.eval) if np.isfinite(v)]
+        vy = [v for v in self.eval if np.isfinite(v)]
+        self.val_curve.setData(vx, vy)
+        if best_epoch in self.ex:
+            v = self.eval[self.ex.index(best_epoch)]
+            if np.isfinite(v):
+                self.best.setData([best_epoch], [v])
+        head = f"Epoch {epoch}" + (f" / {self.total}" if self.total else "")
+        if val_loss is not None and np.isfinite(val_loss):
+            head += f"   ·   train {train_loss:.3f}   ·   validation {val_loss:.3f}"
+        if best_epoch:
+            head += f"   ·   best epoch {best_epoch}"
+        self.header.setText(head + (f"\n{summary}" if summary else ""))
+        self._autorange()
+
+    def _autorange(self):
+        xmax = max([self.total] + self.bx + self.ex + [1])
+        self.plot.setXRange(0, xmax, padding=0.02)
+        vals = [v for v in self.by + self.etrain + self.eval if np.isfinite(v) and v > 0]
+        if vals:
+            lo, hi = np.log10(min(vals)), np.log10(max(vals))
+            pad = max(0.05, (hi - lo) * 0.08)
+            self.plot.setYRange(lo - pad, hi + pad, padding=0)
