@@ -562,7 +562,8 @@ class EPGStudio(QMainWindow):
         self.data_recursive = QCheckBox("Include subfolders")
         self.data_recursive.setChecked(self.settings.value("train_recursive", True, type=bool))
         self.data_recursive.setToolTip("Search every folder below the listed ones. Annotations are matched next to the "
-                                       "recordings, in a sibling <folder>_ANA folder, or in an ANA subfolder.")
+                                       "recordings, in a sibling <folder>_ANA folder, in an ANA subfolder, or in an "
+                                       "<ancestor>_ANA folder up to two levels above.")
         self.data_recursive.toggled.connect(self.refresh_dataset_summary)
         r.addWidget(b_add); r.addWidget(b_rm); r.addStretch(1)
         f.addRow("", r)

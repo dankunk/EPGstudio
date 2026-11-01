@@ -296,6 +296,32 @@ def is_signal_file(fname: str) -> bool:
     return bool(_HOUR_EXT.match(ext)) or ext.lower() in SIGNAL_EXTS
 
 
+_NUM_RE = re.compile(r"^[\s,;]*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?([\s,;]+[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?)*[\s,;]*$")
+
+
+def looks_like_signal_text(path: str) -> bool:
+    """Cheap check that a .txt/.csv/.asc/.dat file holds numeric samples rather
+    than, say, a Stylet+ ``*_log.txt`` session log: after up to 10 header lines,
+    most lines in the first 8 KB must be numbers."""
+    name = os.path.splitext(os.path.basename(path))[0].lower()
+    if name.endswith("_log") or name.endswith(" log"):
+        return False
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(8192)
+    except OSError:
+        return False
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="ignore")
+    else:
+        text = raw.decode("latin-1", errors="ignore")
+    lines = [ln for ln in text.splitlines()[:-1] if ln.strip()]   # last line may be cut off
+    body = lines[10:] if len(lines) > 20 else lines[3:]
+    if len(body) < 5:
+        return False
+    return sum(1 for ln in body if _NUM_RE.match(ln)) >= 0.8 * len(body)
+
+
 def hour_number(path: str) -> Optional[int]:
     m = _HOUR_EXT.match(os.path.splitext(path)[1])
     return int(m.group(2)) if m else None
@@ -419,11 +445,30 @@ def match_key(base: str) -> str:
     return re.sub(r"_+$", "", base.strip().lower())
 
 
+ANA_PARENT_LEVELS = 2   # also look in <ancestor>_ANA up to this many folders above the recording
+
+
 def _ana_dirs_for(sig_dir: str) -> List[str]:
-    """Where annotations for recordings in ``sig_dir`` may live: next to them, in
-    a sibling ``<dir>_ANA`` folder (DiscoEPG layout), or in an ``ANA`` subfolder."""
-    base = sig_dir.rstrip("/\\")
-    return [sig_dir, base + "_ANA", os.path.join(sig_dir, "ANA"), os.path.join(sig_dir, "_ANA")]
+    """Where annotations for recordings in ``sig_dir`` may live, in order: next to
+    them, in a sibling ``<dir>_ANA`` folder (DiscoEPG layout), in an ``ANA``
+    subfolder, or in an ``<ancestor>_ANA`` folder one or two levels up (session
+    folders nested inside e.g. ``0zt/`` with annotations in ``0zt_ANA/``)."""
+    base = os.path.normpath(sig_dir)
+    dirs = [sig_dir, base + "_ANA", os.path.join(sig_dir, "ANA"), os.path.join(sig_dir, "_ANA")]
+    cur = base
+    for _ in range(ANA_PARENT_LEVELS):
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur or os.path.dirname(parent) == parent:
+            break                               # stop at the drive / filesystem root
+        cur = parent
+        dirs.append(cur + "_ANA")
+    seen, out = set(), []
+    for d in dirs:
+        k = os.path.normcase(os.path.abspath(d))
+        if k not in seen:
+            seen.add(k)
+            out.append(d)
+    return out
 
 
 def _ana_index(d: str, cache: Dict[str, Tuple[Dict[str, str], Dict[str, str]]]):
@@ -517,6 +562,8 @@ def scan_recordings(folders, recursive: bool = True, require_ana: bool = True) -
         for fname in names:
             if not is_signal_file(fname) or not os.path.isfile(os.path.join(d, fname)):
                 continue
+            if hour_number(fname) is None and not looks_like_signal_text(os.path.join(d, fname)):
+                continue        # logs, notes and other non-signal text files
             base = os.path.splitext(fname)[0]
             key = (os.path.normcase(os.path.abspath(d)), base.lower())
             groups.setdefault(key, []).append(os.path.join(d, fname))

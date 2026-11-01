@@ -60,7 +60,8 @@ def write_markdown(path: str, rows, rep: DiscoveryReport, folders: List[str], re
         *[f"- `{d}`" for d in folders], "",
         f"**{n_m} matched**, {len(rep.unmatched_signals)} recording(s) without an .ANA, "
         f"{len(rep.unmatched_anas)} .ANA file(s) without a recording, {rep.folders_scanned} folders scanned.", "",
-        "Annotations are matched by file name, ignoring a trailing underscore (`rec_.ANA` pairs with `rec.D01`).", "",
+        "Annotations are matched by file name, ignoring a trailing underscore (`rec_.ANA` pairs with `rec.D01`), "
+        "next to the recording, in `<folder>_ANA`, in an `ANA` subfolder, or in `<ancestor>_ANA` up to two levels up.", "",
     ]
     for status, title in ((STATUS_MATCHED, "Matched"), (STATUS_NO_ANA, "Recordings without an .ANA (skipped)"),
                           (STATUS_NO_SIGNAL, ".ANA files without a recording")):
@@ -93,7 +94,9 @@ class DatasetReportDialog(QDialog):
                       f"{len(rep.unmatched_anas)} .ANA without a recording · {rep.folders_scanned} folders searched")
         lay.addWidget(head)
         note = QLabel("Annotations are matched by file name next to the recording, in a sibling <folder>_ANA folder, "
-                      "or in an ANA subfolder, ignoring a trailing underscore (rec_.ANA pairs with rec.D01).")
+                      "in an ANA subfolder, or in an <ancestor>_ANA folder up to two levels above (e.g. 0zt_ANA for "
+                      "recordings in 0zt/<session>/), ignoring a trailing underscore (rec_.ANA pairs with rec.D01). "
+                      "Log and other non-numeric text files are not counted as recordings.")
         note.setWordWrap(True)
         theme.set_role(note, "muted")
         lay.addWidget(note)
