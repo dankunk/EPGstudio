@@ -20,3 +20,6 @@ epgData/**/*.aq8
 # Models
 models/
 
+# epgInventory output
+epgInventory/output/*
+epgInventory/*.zip

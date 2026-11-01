@@ -1,24 +1,35 @@
 #!/usr/bin/env python3
 """
-epg_inventory.py - read-only inventory of Stylet+ EPG datasets.
-
-Scans one or more folders (recursively) and writes a report describing every
-recording (.D0x / .A0x), every annotation (.ANA), how they pair up, what is
-missing, what looks misnamed or misplaced, and which files are duplicated across
-dataset copies.
+epg_inventory.py v2 - read-only inventory of Stylet+ EPG datasets.
 
     python epg_inventory.py  PATH [PATH ...]  [-o OUTPUT_DIR]
 
-Nothing inside the scanned folders is modified, moved or created. All output
-goes to OUTPUT_DIR (default: ./epg_inventory_<date>_<time>) plus a .zip of it.
+Scans folders recursively and reports, for every recording session:
+which channels exist, which have an annotation, how each annotation was paired
+(and why), what looks misnamed, misplaced or incomplete, and what to fix.
 
-Requires Python 3.8+. numpy is optional (enables quick signal-quality checks).
+How pairing works
+-----------------
+Stylet+ writes one *session* per acquisition run (a base name plus -ch1..-ch8),
+and annotations normally reuse that base name. Pairing therefore happens in two
+steps, always within the same top-level dataset folder:
+
+1. Same name: the .ANA name equals the recording name, ignoring case and
+   trailing underscores/spaces.
+2. Same session, same channel: for the rest, each name is read as
+   session + channel + date + words. An .ANA group is paired with the recording
+   session that has the same date (written any common way: 2022-10-01,
+   22-10-01, 10-01-2022, 2022_10_1, 221001 ...), the most words in common and the
+   same channels. The channel number must always match exactly.
+
+Every pairing records its reason. Nothing inside the scanned folders is
+modified; all output goes to OUTPUT_DIR (default ./epg_inventory_<date>_<time>)
+plus a .zip of it. Python 3.8+; numpy optional (enables signal quality checks).
 """
 from __future__ import annotations
 
 import argparse
 import csv
-import difflib
 import hashlib
 import json
 import os
@@ -27,26 +38,28 @@ import shutil
 import sys
 import time
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import date, datetime
 
 try:
     import numpy as np
-except ImportError:  # signal statistics are skipped without numpy
+except ImportError:
     np = None
 
-VERSION = "1.0"
+VERSION = "2.0"
 FS = 100
 HOUR_SAMPLES = 3600 * FS
 END_CODES = {12, 99}
 CODE_NAMES = {1: "NP", 2: "C", 3: "E1e", 4: "E1", 5: "E2", 6: "F", 7: "G", 8: "pd", 9: "pd-II2", 10: "pd-II3",
               11: "D", 12: "End", 99: "End"}
 HOUR_RE = re.compile(r"^\.([DdAa])(\d{1,3})$")
-TEXT_SIGNAL_EXT = {".csv", ".txt", ".asc", ".dat"}
 SKIP_DIRS = {".git", "__pycache__", ".ipynb_checkpoints", "$RECYCLE.BIN", "System Volume Information"}
 JUNK_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}
+# words that carry no identity (recording length, file-type hints)
+NOISE_WORDS = {"8h", "8hr", "8hrs", "8hour", "8hours", "h", "hr", "hrs", "hour", "hours", "ana", "epg", "copy", "final",
+               "new", "edited", "corrected"}
 
 
-# --------------------------------------------------------------------------- utilities
+# ============================================================================ helpers
 
 def human(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -59,10 +72,7 @@ def human(n: float) -> str:
 def sha256_file(path: str, chunk: int = 1 << 20) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        while True:
-            b = f.read(chunk)
-            if not b:
-                break
+        for b in iter(lambda: f.read(chunk), b""):
             h.update(b)
     return h.hexdigest()
 
@@ -76,8 +86,10 @@ def classify(fname: str) -> str:
         return "signal_binary" if ext[1].lower() == "d" else "signal_ascii"
     if ext.lower() == ".ana":
         return "pred_annotation" if base.lower().endswith("_pred") else "annotation"
-    if ext.lower() in TEXT_SIGNAL_EXT:
-        return "text_maybe_signal"
+    if re.match(r"^\.aq\d+$", ext.lower()):
+        return "stylet_config"
+    if low.endswith("_log.txt"):
+        return "stylet_log"
     if ext.lower() in (".zip", ".7z", ".rar", ".tar", ".gz"):
         return "archive"
     if ext.lower() in (".xlsx", ".xls", ".csv"):
@@ -85,35 +97,168 @@ def classify(fname: str) -> str:
     return "other"
 
 
-def normalize_name(stem: str) -> str:
-    """Aggressive name normalisation for fuzzy pairing of recordings and annotations."""
+# ============================================================================ name parsing
+
+CH_RE = re.compile(r"^(?P<base>.*?)[\s_\-.]*ch[\s_\-]?(?P<ch>\d{1,2})$", re.I)
+
+
+def split_channel(stem: str):
+    """'8hr_0zt_2022-10-01-ch3' -> ('8hr_0zt_2022-10-01', 3); no channel -> (stem, None)."""
+    s = stem.strip().rstrip("_ ")
+    m = CH_RE.match(s)
+    if m and m.group("base"):
+        return m.group("base").rstrip("_- ."), int(m.group("ch"))
+    return s, None
+
+
+MAX_YEAR = datetime.now().year
+
+
+def _valid(y, m, d):
+    try:
+        return date(y, m, d) if 2000 <= y <= MAX_YEAR else None
+    except ValueError:
+        return None
+
+
+def parse_dates(text: str):
+    """All dates a name could contain, as a set of (y, m, d); y = 0 when no year.
+
+    Numeric runs separated by - _ . or space are read as Y-M-D, M-D-Y, D-M-Y (4- or
+    2-digit years), compact YYYYMMDD / DDMMYY / YYMMDD / MMDDYY, and M-D without a
+    year. Ambiguous strings yield several candidates; two names share a date when
+    their candidate sets overlap."""
+    toks = re.split(r"[\s_\-.]+", text)
+    out = set()
+    # runs of consecutive purely numeric tokens
+    runs, cur = [], []
+    for t in toks:
+        if t.isdigit():
+            cur.append(t)
+        else:
+            if cur:
+                runs.append(cur)
+            cur = []
+        # compact forms inside a token, e.g. "060815MtApGi" or "20210827"
+        for m in re.finditer(r"(?<!\d)(\d{8}|\d{6})(?!\d)", t):
+            s = m.group(1)
+            if len(s) == 8:
+                for y, mo, d in ((s[:4], s[4:6], s[6:]), (s[4:], s[:2], s[2:4]), (s[4:], s[2:4], s[:2])):
+                    if _valid(int(y), int(mo), int(d)):
+                        out.add((int(y), int(mo), int(d)))
+            else:
+                a, b, c = int(s[:2]), int(s[2:4]), int(s[4:])
+                for y, mo, d in ((2000 + c, b, a), (2000 + a, b, c), (2000 + c, a, b)):
+                    if _valid(y, mo, d):
+                        out.add((y, mo, d))
+    if cur:
+        runs.append(cur)
+    for run in runs:
+        nums = [int(x) for x in run]
+        lens = [len(x) for x in run]
+        for i in range(len(nums) - 2):
+            a, b, c = nums[i:i + 3]
+            la, lc = lens[i], lens[i + 2]
+            cands = []
+            if la == 4:
+                cands.append((a, b, c))                      # Y-M-D
+            if lc == 4:
+                cands += [(c, a, b), (c, b, a)]              # M-D-Y, D-M-Y
+            if la <= 2 and lc <= 2:
+                cands += [(2000 + a, b, c), (2000 + c, a, b), (2000 + c, b, a)]
+            for y, m, d in cands:
+                if _valid(y, m, d):
+                    out.add((y, m, d))
+        if len(nums) == 2 and all(l <= 2 for l in lens):    # "10-24": month-day, no year
+            a, b = nums
+            for m, d in ((a, b), (b, a)):
+                if _valid(2020, m, d) or (m == 2 and d == 29):
+                    out.add((0, m, d))
+    return out
+
+
+def dates_agree(a: set, b: set) -> bool:
+    if a & b:
+        return True
+    a_md = {(m, d) for y, m, d in a}
+    b_md = {(m, d) for y, m, d in b}
+    return any(y == 0 for y, _, _ in a | b) and bool(a_md & b_md)
+
+
+def date_text(ds: set) -> str:
+    full = sorted(d for d in ds if d[0])
+    if full:
+        return ", ".join(f"{y}-{m:02d}-{d:02d}" for y, m, d in full[:2]) + (" …" if len(full) > 2 else "")
+    return ", ".join(f"{m:02d}-{d:02d}" for _, m, d in sorted(ds)[:2])
+
+
+def name_words(text: str):
+    """Identity words of a name: lower-case alphanumeric tokens without pure
+    numbers and noise words. 'zt0'/'0zt' and 'ct8'/'8ct' are normalised."""
+    words = set()
+    for t in re.split(r"[^0-9a-zA-Z]+", text.lower()):
+        if not t or t.isdigit() or t in NOISE_WORDS:
+            continue
+        m = re.fullmatch(r"(?:(\d+)(zt|ct)|(zt|ct)(\d+))", t)
+        if m:
+            t = f"{m.group(1) or m.group(4)}{m.group(2) or m.group(3)}"
+        words.add(t)
+    return words
+
+
+def zt_of(text: str):
+    m = re.search(r"(?<![a-z0-9])(\d{1,2})\s?(zt|ct)(?![a-z])|(?<![a-z])(zt|ct)\s?(\d{1,2})(?!\d)", text.lower())
+    if not m:
+        return None
+    return int(m.group(1) or m.group(4))
+
+
+def session_dates(r) -> set:
+    """A recording's date: from its own file name, or from its folder if the name has none."""
+    return parse_dates(r["base"]) or parse_dates(os.path.basename(r["dir"]))
+
+
+def folder_date_conflict(r, sessions_in_dir: int = 1):
+    """File-name date vs. the date of a folder that is named after the session:
+    the folder holds at most two sessions and shares identity words such as '0zt'
+    or 'll' with the file name (so dataset/export folders are not compared)."""
+    if sessions_in_dir > 2:
+        return None
+    folder = os.path.basename(r["dir"])
+    r_dates, d_dates = parse_dates(r["base"]), parse_dates(folder)
+    if not (r_dates and d_dates) or dates_agree(r_dates, d_dates):
+        return None
+    if not (name_words(folder) & name_words(r["base"])):
+        return None
+    return f"file name date {date_text(r_dates)} differs from folder date {date_text(d_dates)}"
+
+
+def normalized_key(stem: str) -> str:
+    """Looser name key: drops copy markers ("(1)", "copy"), _ANA/_analysis suffixes,
+    stacked extensions, separators and leading zeros ("ch03" = "ch3", "synth04" = "synth4")."""
     s = stem.strip().lower()
-    for _ in range(3):  # strip stacked extensions like name.D01.ANA or name.ana.ana
-        s = re.sub(r"\.(ana|d\d{1,3}|a\d{1,3}|txt|csv)$", "", s)
-    s = re.sub(r"\s*\(\d+\)$", "", s)                    # "name (1)"
+    for _ in range(3):
+        s = re.sub(r"\.(ana|d\d{1,3}|a\d{1,3}|txt)$", "", s)
+    s = re.sub(r"\s*\(\d+\)$", "", s)
     s = re.sub(r"^(copy of |copy_of_)", "", s)
-    s = re.sub(r"([ _-]copy(\d*)?)$", "", s)
-    s = re.sub(r"[ _.-]*(ana|anal|analysis|pred|edited|final|corrected|new)$", "", s)
-    s = re.sub(r"[\s_.\-]+", "_", s).strip("_")
-    s = re.sub(r"(?<![0-9])0+(?=\d)", "", s)             # ch03 -> ch3, 007 -> 7
+    s = re.sub(r"[ _.-]*(copy\d*|ana|analysis|edited|final|corrected)$", "", s)
+    s = re.sub(r"[^0-9a-z]+", "", s)
+    s = re.sub(r"(?<![0-9])0+(?=[0-9])", "", s)
     return s
 
 
-def similarity(a: str, b: str) -> float:
-    return difflib.SequenceMatcher(None, a, b).ratio()
+def simple_key(stem: str) -> str:
+    return stem.strip().lower().rstrip("_ ").strip()
 
 
-# --------------------------------------------------------------------------- signals
+# ============================================================================ files
 
 def read_binary_header(path: str):
-    """Stylet+ binary hour file: three text header lines, then float32 samples."""
     with open(path, "rb") as f:
         lines = [f.readline() for _ in range(3)]
-        data_offset = f.tell()
-    size = os.path.getsize(path)
-    header = [ln.decode("latin-1", errors="replace").strip()[:200] for ln in lines]
-    payload = size - data_offset
-    return header, data_offset, payload // 4, payload % 4
+        off = f.tell()
+    payload = os.path.getsize(path) - off
+    return [ln.decode("latin-1", errors="replace").strip()[:200] for ln in lines], off, payload // 4, payload % 4
 
 
 def signal_stats(path: str, offset: int):
@@ -125,89 +270,23 @@ def signal_stats(path: str, offset: int):
             v = np.fromfile(f, dtype="<f4")
     except (OSError, ValueError):
         return {"read_error": True}
-    n = len(v)
-    if n == 0:
+    if len(v) == 0:
         return {"n": 0}
-    finite = np.isfinite(v)
-    vf = v[finite] if not finite.all() else v
-    out = {"n": int(n), "nan_or_inf": int(n - finite.sum())}
+    fin = np.isfinite(v)
+    vf = v[fin]
+    out = {"n": int(len(v)), "nan_or_inf": int((~fin).sum())}
     if len(vf) == 0:
         return out
-    out.update(min=float(vf.min()), max=float(vf.max()), mean=float(vf.mean()), std=float(vf.std()))
-    d = np.abs(np.diff(vf)) if len(vf) > 1 else np.zeros(1)
-    out["flat_frac"] = float((d < 1e-6).mean())
-    rng = out["max"] - out["min"]
-    if rng > 0:
-        out["at_rail_frac"] = float(((vf >= out["max"] - 1e-6 * max(1, abs(out["max"]))) |
-                                     (vf <= out["min"] + 1e-6 * max(1, abs(out["min"])))).mean())
-    w = 10 * FS  # 10 s windows
+    out.update(min=float(vf.min()), max=float(vf.max()), std=float(vf.std()))
+    if out["max"] > out["min"]:
+        tol = 1e-6 * max(1.0, abs(out["max"]), abs(out["min"]))
+        out["at_rail_frac"] = float(((vf >= out["max"] - tol) | (vf <= out["min"] + tol)).mean())
+    w = 10 * FS
     k = len(vf) // w
     if k:
-        sd = vf[: k * w].reshape(k, w).std(axis=1)
-        out["dead_10s_windows_frac"] = float((sd < 1e-4).mean())
+        out["dead_frac"] = float((vf[:k * w].reshape(k, w).std(axis=1) < 1e-4).mean())
     return out
 
-
-class SignalCache:
-    """Loads whole recordings (hour files concatenated) on demand, keeping a few in memory."""
-
-    def __init__(self, keep: int = 6):
-        self.keep, self.data, self.order = keep, {}, []
-
-    def get(self, rec):
-        if np is None:
-            return None
-        rid = rec["id"]
-        if rid not in self.data:
-            parts = []
-            for name in rec["files"]:
-                path = os.path.join(rec["dir"], name)
-                try:
-                    if HOUR_RE.match(os.path.splitext(name)[1]).group(1).lower() == "d":
-                        _, off, _, _ = read_binary_header(path)
-                        with open(path, "rb") as f:
-                            f.seek(off)
-                            parts.append(np.fromfile(f, dtype="<f4"))
-                    else:
-                        vals = []
-                        with open(path, "r", errors="replace") as f:
-                            for line in f:
-                                bits = line.replace(",", ".").split(";")
-                                try:
-                                    vals.append(float(bits[1] if len(bits) > 1 else bits[0]))
-                                except (ValueError, IndexError):
-                                    pass
-                        parts.append(np.asarray(vals, dtype=np.float32))
-                except (OSError, AttributeError):
-                    return None
-            self.data[rid] = np.concatenate(parts) if parts else np.zeros(0, np.float32)
-            self.order.append(rid)
-            while len(self.order) > self.keep:
-                self.data.pop(self.order.pop(0), None)
-        return self.data[rid]
-
-
-def voltage_fingerprint(rows, sig, t_offset: float = 0.0):
-    """Agreement between the voltages written in an .ANA (3rd column, Stylet+ records
-    the signal level at each transition) and the recording's signal at those times.
-    Returns (pearson_r, n_rows_used) or (None, n)."""
-    if np is None or sig is None or len(sig) == 0:
-        return None, 0
-    pts = [(t, v) for c, t, v in rows if v != 0.0 and c not in END_CODES]
-    idx = np.array([int(round((t - t_offset) * FS)) for t, _ in pts], dtype=np.int64)
-    ok = (idx >= 5) & (idx < len(sig) - 5)
-    if ok.sum() < 5:
-        return None, int(ok.sum())
-    idx = idx[ok]
-    ana_v = np.array([v for (t, v), k in zip(pts, ok) if k], dtype=np.float64)
-    win = np.stack([sig[idx + d] for d in range(-5, 6)], axis=1).astype(np.float64)
-    sig_v = np.median(win, axis=1)
-    if ana_v.std() < 1e-9 or sig_v.std() < 1e-9:
-        return None, int(len(idx))
-    return float(np.corrcoef(ana_v, sig_v)[0, 1]), int(len(idx))
-
-
-# --------------------------------------------------------------------------- annotations
 
 def decode_text(raw: bytes):
     if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
@@ -223,78 +302,64 @@ def decode_text(raw: bytes):
 
 
 def parse_ana(path: str):
-    info = {"encoding": "", "rows": 0, "bad_lines": 0, "codes": {}, "first_time": None, "last_time": None,
-            "end_marker": None, "end_time": None, "duplicate_times": 0, "non_monotonic": 0, "unknown_codes": [],
-            "rule_issues": [], "parse_error": ""}
+    info = {"encoding": "", "rows": 0, "bad_lines": 0, "codes": {}, "last_time": None, "end_marker": None,
+            "end_time": None, "non_monotonic": 0, "unknown_codes": [], "rule_issues": [], "parse_error": "",
+            "content_hash": ""}
     try:
         with open(path, "rb") as f:
             raw = f.read()
     except OSError as exc:
         info["parse_error"] = str(exc)
-        return info, []
-    text, enc = decode_text(raw)
-    info["encoding"] = enc
-    text = text.replace("\x00", "").replace("﻿", "")
+        return info
+    text, info["encoding"] = decode_text(raw)
     rows = []
-    for line in text.splitlines():
+    for line in text.replace("\x00", "").replace("﻿", "").splitlines():
         parts = line.replace(";", "\t").split()
         if not parts:
             continue
-        if len(parts) < 2:
-            info["bad_lines"] += 1
-            continue
         try:
-            code = int(float(parts[0].replace(",", ".")))
-            t = float(parts[1].replace(",", "."))
-        except ValueError:
+            rows.append((int(float(parts[0].replace(",", "."))), float(parts[1].replace(",", "."))))
+        except (ValueError, IndexError):
             info["bad_lines"] += 1
-            continue
-        try:
-            v = float(parts[2].replace(",", ".")) if len(parts) > 2 else 0.0
-        except ValueError:
-            v = 0.0
-        rows.append((code, t, v))
     info["rows"] = len(rows)
     if not rows:
-        info["parse_error"] = info["parse_error"] or "no readable rows"
-        return info, rows
-    info["codes"] = {str(k): v for k, v in sorted(Counter(r[0] for r in rows).items())}
-    info["first_time"], info["last_time"] = rows[0][1], max(r[1] for r in rows)
-    times = [r[1] for r in rows]
-    info["duplicate_times"] = len(times) - len(set(times))
+        info["parse_error"] = "no readable rows"
+        return info
+    info["codes"] = {str(k): v for k, v in sorted(Counter(c for c, _ in rows).items())}
+    info["last_time"] = max(t for _, t in rows)
+    times = [t for _, t in rows]
     info["non_monotonic"] = sum(1 for a, b in zip(times, times[1:]) if b < a)
-    info["unknown_codes"] = sorted({r[0] for r in rows if r[0] not in CODE_NAMES})
-    ends = [(r[0], r[1]) for r in rows if r[0] in END_CODES]
+    info["unknown_codes"] = sorted({c for c, _ in rows if c not in CODE_NAMES})
+    ends = [(c, t) for c, t in rows if c in END_CODES]
     if ends:
         info["end_marker"], info["end_time"] = ends[-1]
-
-    # DiscoEPG annotation guidelines (pd subphases 9/10 count as part of pd)
-    seq = [(i, r[0]) for i, r in enumerate(rows) if r[0] not in (9, 10)]
+    seq = [c for c, _ in rows if c not in (9, 10)]
     issues = []
-    if seq and seq[0][1] != 1:
-        issues.append(f"starts with {CODE_NAMES.get(seq[0][1], seq[0][1])}, not NP")
-    for k, (i, c) in enumerate(seq):
-        nxt = seq[k + 1][1] if k + 1 < len(seq) else None
-        prv = seq[k - 1][1] if k > 0 else None
+    if seq and seq[0] != 1:
+        issues.append(f"starts with {CODE_NAMES.get(seq[0], seq[0])}")
+    for k, c in enumerate(seq):
+        nxt = seq[k + 1] if k + 1 < len(seq) else None
+        prv = seq[k - 1] if k else None
         if c == 1 and nxt is not None and nxt not in (2, 12, 99):
-            issues.append(f"row {i + 1}: NP followed by {CODE_NAMES.get(nxt, nxt)}")
+            issues.append(f"NP→{CODE_NAMES.get(nxt, nxt)}")
         if c == 5 and prv not in (4, 5):
-            issues.append(f"row {i + 1}: E2 preceded by {CODE_NAMES.get(prv, prv)}")
+            issues.append(f"{CODE_NAMES.get(prv, prv)}→E2")
         if c in (6, 7, 8) and prv != 2:
-            issues.append(f"row {i + 1}: {CODE_NAMES[c]} preceded by {CODE_NAMES.get(prv, prv)}")
+            issues.append(f"{CODE_NAMES.get(prv, prv)}→{CODE_NAMES[c]}")
     if not ends:
-        issues.append("no end marker (12/99)")
+        issues.append("no end marker")
     info["rule_issues"] = issues
-    return info, rows
+    info["content_hash"] = hashlib.sha256("\n".join(f"{c}\t{t:.2f}" for c, t in rows).encode()).hexdigest()[:16]
+    return info
 
 
-# --------------------------------------------------------------------------- scanning
+# ============================================================================ scan
 
-def walk(roots, progress=True):
+def walk(roots, say):
     files = []
     for root in roots:
-        root_abs = os.path.abspath(root)
-        for d, subdirs, names in os.walk(root_abs):
+        root = os.path.abspath(root)
+        for d, subdirs, names in os.walk(root):
             subdirs[:] = sorted(s for s in subdirs if s not in SKIP_DIRS and not s.startswith("."))
             for n in sorted(names):
                 p = os.path.join(d, n)
@@ -302,355 +367,535 @@ def walk(roots, progress=True):
                     st = os.stat(p)
                 except OSError:
                     continue
-                files.append({"root": root_abs, "path": p, "rel": os.path.relpath(p, root_abs), "dir": d,
-                              "name": n, "ext": os.path.splitext(n)[1], "size": st.st_size,
+                rel = os.path.relpath(p, root)
+                top = rel.split(os.sep)[0] if os.sep in rel else "."
+                top = re.sub(r"[ _-]+ana$", "", top, flags=re.I) or top     # <dataset>_ANA belongs to <dataset>
+                files.append({"root": root, "path": p, "rel": rel, "dir": d, "rel_dir": os.path.dirname(rel),
+                              "dataset": top, "name": n,
+                              "ext": os.path.splitext(n)[1], "size": st.st_size,
                               "mtime": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
                               "kind": classify(n)})
-            if progress and len(files) and len(files) % 2000 < len(names):
-                print(f"  … {len(files)} files", flush=True)
+        say(f"  {root}: {sum(1 for f in files if f['root'] == root)} files")
     return files
 
 
-def build(roots, do_hash=True, do_stats=True, progress=True):
+def build(roots, do_hash=True, do_stats=True, say=print):
     t0 = time.time()
-    say = print if progress else (lambda *a, **k: None)
     say(f"Scanning {len(roots)} folder(s)…")
-    files = walk(roots, progress)
-    say(f"  {len(files)} files found")
+    files = walk(roots, say)
 
-    # ---- hashes and per-file details
-    for i, f in enumerate(files):
-        if f["kind"] in ("signal_binary", "signal_ascii", "annotation", "pred_annotation") and do_hash:
-            try:
-                f["sha256"] = sha256_file(f["path"])
-            except OSError:
-                f["sha256"] = ""
-        if progress and i and i % 500 == 0:
-            say(f"  hashed {i}/{len(files)}")
-
-    # ---- recordings: group hour files by (dir, stem)
+    # ---------------- recordings
     groups = defaultdict(list)
+    ascii_copies = defaultdict(list)
     for f in files:
         if f["kind"] in ("signal_binary", "signal_ascii"):
             groups[(f["dir"], os.path.splitext(f["name"])[0])].append(f)
-    recordings = []
-    for (d, stem), fs in sorted(groups.items()):
+    # A recording may exist both as binary .D0x and as an ASCII export .A0x: keep the
+    # binary files as the recording and note the ASCII copy.
+    for key, fs in list(groups.items()):
+        kinds = {x["kind"] for x in fs}
+        if kinds == {"signal_binary", "signal_ascii"}:
+            ascii_copies[key] = [x for x in fs if x["kind"] == "signal_ascii"]
+            groups[key] = [x for x in fs if x["kind"] == "signal_binary"]
+    recs = []
+    for n_done, ((d, stem), fs) in enumerate(sorted(groups.items())):
         fs.sort(key=lambda x: int(HOUR_RE.match(x["ext"]).group(2)))
         hours = [int(HOUR_RE.match(x["ext"]).group(2)) for x in fs]
-        kinds = {x["kind"] for x in fs}
-        rec = {"id": f"R{len(recordings) + 1:04d}", "root": fs[0]["root"], "dir": d,
-               "rel_dir": os.path.relpath(d, fs[0]["root"]), "stem": stem, "norm": normalize_name(stem),
-               "format": "binary" if kinds == {"signal_binary"} else ("ascii" if kinds == {"signal_ascii"} else "mixed"),
-               "hours": hours, "n_files": len(fs), "files": [x["name"] for x in fs],
-               "missing_hours": sorted(set(range(1, max(hours) + 1)) - set(hours)),
-               "size": sum(x["size"] for x in fs), "samples": 0, "duration_s": None, "header": [],
-               "short_hours": [], "odd_byte_files": [], "stats": {}, "issues": []}
-        total = 0
-        stat_rows = []
+        base, ch = split_channel(stem)
+        f0 = fs[0]
+        r = {"id": f"R{len(recs) + 1:04d}", "root": f0["root"], "dataset": f0["dataset"], "dir": d,
+             "rel_dir": f0["rel_dir"], "stem": stem, "base": base, "channel": ch,
+             "format": "ascii" if f0["kind"] == "signal_ascii" else "binary", "hours": hours,
+             "missing_hours": sorted(set(range(1, max(hours) + 1)) - set(hours)), "size": sum(x["size"] for x in fs),
+             "duration_s": 0.0, "header": [], "flags": [], "annotation": None, "pair_reason": "", "identical_to": [],
+             "ascii_export": len(ascii_copies.get((d, stem), []))}
+        total, stats, hasher = 0, [], hashlib.sha256()
         for x in fs:
             if x["kind"] == "signal_binary":
                 hdr, off, n, rem = read_binary_header(x["path"])
-                if not rec["header"]:
-                    rec["header"] = hdr
+                r["header"] = r["header"] or hdr
                 total += n
                 if rem:
-                    rec["odd_byte_files"].append(x["name"])
-                h = int(HOUR_RE.match(x["ext"]).group(2))
-                if n < HOUR_SAMPLES * 0.98 and h != max(hours):
-                    rec["short_hours"].append(f"{x['name']} ({n / FS / 60:.1f} min)")
+                    r["flags"].append(f"{x['name']}: size not a whole number of samples")
                 if n > HOUR_SAMPLES * 1.02:
-                    rec["issues"].append(f"{x['name']} longer than 1 h at 100 Hz ({n / FS / 60:.1f} min): check sampling rate")
+                    r["flags"].append(f"{x['name']} is {n / FS / 60:.0f} min long (check sampling rate)")
                 if do_stats and np is not None:
                     s = signal_stats(x["path"], off)
                     s["file"] = x["name"]
-                    stat_rows.append(s)
+                    stats.append(s)
             else:
                 try:
                     with open(x["path"], "rb") as fh:
-                        n_lines = sum(1 for _ in fh)
-                    total += n_lines
+                        total += sum(1 for _ in fh)
                 except OSError:
                     pass
-        rec["samples"] = total
-        rec["duration_s"] = round(total / FS, 2) if total else 0.0
-        if stat_rows:
-            dead = [s for s in stat_rows if s.get("dead_10s_windows_frac", 0) > 0.5 or s.get("std", 1) < 1e-4]
-            rail = [s for s in stat_rows if s.get("at_rail_frac", 0) > 0.05]
-            nans = sum(s.get("nan_or_inf", 0) for s in stat_rows)
-            rec["stats"] = {
-                "std_median": float(np.median([s.get("std", 0) for s in stat_rows])),
-                "min": min(s.get("min", 0) for s in stat_rows), "max": max(s.get("max", 0) for s in stat_rows),
-                "dead_hours": [s["file"] for s in dead], "clipped_hours": [s["file"] for s in rail],
-                "nan_or_inf": int(nans),
-                "dead_frac": float(np.mean([s.get("dead_10s_windows_frac", 0) for s in stat_rows])),
-            }
+            if do_hash:
+                try:
+                    hasher.update(sha256_file(x["path"]).encode())
+                except OSError:
+                    hasher.update(x["name"].encode())
+            else:
+                hasher.update(f"{x['name']}:{x['size']}".encode())
+        r["duration_s"] = round(total / FS, 1)
+        r["content_hash"] = hasher.hexdigest()[:16]
+        if r["missing_hours"]:
+            r["flags"].append("missing hour file(s) " + ", ".join(f"{h:02d}" for h in r["missing_hours"]))
+        if stats:
+            dead = [s["file"] for s in stats if s.get("dead_frac", 0) > 0.5 or s.get("std", 1) < 1e-4]
+            rail = [s["file"] for s in stats if s.get("at_rail_frac", 0) > 0.05]
+            nans = sum(s.get("nan_or_inf", 0) for s in stats)
+            r["dead_hours"], r["clipped_hours"] = dead, rail
             if dead:
-                rec["issues"].append(f"flat/dead signal in {len(dead)} hour file(s): {', '.join(rec['stats']['dead_hours'][:4])}")
+                r["flags"].append(f"flat signal in {len(dead)}/{len(stats)} hour file(s)")
             if rail:
-                rec["issues"].append(f"signal at amplifier rail >5% in {', '.join(rec['stats']['clipped_hours'][:4])}")
+                r["flags"].append(f"clipped (>5% at rail) in {len(rail)}/{len(stats)} hour file(s)")
             if nans:
-                rec["issues"].append(f"{nans} NaN/inf samples")
-        if rec["missing_hours"]:
-            rec["issues"].append("missing hour file(s): " + ", ".join(f"{x:02d}" for x in rec["missing_hours"]))
-        if rec["short_hours"]:
-            rec["issues"].append("short hour file(s) before the last: " + "; ".join(rec["short_hours"]))
-        if rec["odd_byte_files"]:
-            rec["issues"].append("payload not a multiple of 4 bytes: " + ", ".join(rec["odd_byte_files"]))
-        h = hashlib.sha256()
-        for x in fs:
-            h.update((x.get("sha256") or f"{x['name']}:{x['size']}").encode())
-        rec["content_hash"] = h.hexdigest()[:16]
-        recordings.append(rec)
-    say(f"  {len(recordings)} recordings")
+                r["flags"].append(f"{nans} NaN/inf samples")
+        recs.append(r)
+        if (n_done + 1) % 200 == 0:
+            say(f"  read {n_done + 1}/{len(groups)} recordings")
+    say(f"  {len(recs)} recordings")
 
-    # ---- annotations
-    annotations = []
+    # ---------------- annotations
+    anas = []
     for f in files:
         if f["kind"] not in ("annotation", "pred_annotation"):
             continue
-        info, rows = parse_ana(f["path"])
         stem = os.path.splitext(f["name"])[0]
-        a = {"id": f"A{len(annotations) + 1:04d}", "root": f["root"], "dir": f["dir"],
-             "rel_dir": os.path.relpath(f["dir"], f["root"]), "file": f["name"], "stem": stem,
-             "norm": normalize_name(stem), "is_prediction": f["kind"] == "pred_annotation", "size": f["size"],
-             "mtime": f["mtime"], "sha256": f.get("sha256", ""), **info,
-             "has_voltages": sum(1 for r in rows if r[2] != 0.0) >= 5}
-        a["_rows"] = rows
-        if rows:
-            norm_rows = "\n".join(f"{r[0]}\t{r[1]:.2f}" for r in rows)
-            a["content_hash"] = hashlib.sha256(norm_rows.encode()).hexdigest()[:16]
-        else:
-            a["content_hash"] = ""
-        annotations.append(a)
-    say(f"  {len(annotations)} annotation files")
+        base, ch = split_channel(re.sub(r"(\.(d|a)\d{1,3})+$", "", stem, flags=re.I))
+        a = {"id": f"A{len(anas) + 1:04d}", "root": f["root"], "dataset": f["dataset"], "dir": f["dir"],
+             "rel_dir": f["rel_dir"], "file": f["name"], "stem": stem, "base": base, "channel": ch,
+             "is_prediction": f["kind"] == "pred_annotation", "mtime": f["mtime"], "recording": None,
+             "pair_reason": "", "warnings": [], **parse_ana(f["path"])}
+        anas.append(a)
+    say(f"  {len(anas)} annotation files")
 
-    # ---- matching
-    matches = match(recordings, annotations)
-    if np is not None and do_stats:
-        say("  checking annotation voltages against the signals…")
-        fingerprint(recordings, annotations, matches, say)
-    resolve_conflicts(matches)
+    pair(recs, anas)
+    check_pairs(recs, anas)
+    sessions = build_sessions(recs, anas)
 
-    # ---- duplicates across copies
-    rec_dupes = defaultdict(list)
-    for r in recordings:
-        rec_dupes[r["content_hash"]].append(r["id"])
-    ana_dupes = defaultdict(list)
-    for a in annotations:
-        if a["content_hash"]:
-            ana_dupes[a["content_hash"]].append(a["id"])
-    for r in recordings:
-        r["identical_copies"] = [x for x in rec_dupes[r["content_hash"]] if x != r["id"]]
-    for a in annotations:
-        a["identical_copies"] = [x for x in ana_dupes.get(a["content_hash"], []) if x != a["id"]]
-
-    for a in annotations:
-        a.pop("_rows", None)
+    # identical copies (same signal content in several places)
+    by_hash = defaultdict(list)
+    for r in recs:
+        by_hash[r["content_hash"]].append(r)
+    for g in by_hash.values():
+        if len(g) > 1:
+            for r in g:
+                r["identical_to"] = [os.path.join(x["rel_dir"], x["stem"]) for x in g if x is not r]
     other = [f for f in files if f["kind"] not in ("signal_binary", "signal_ascii", "annotation", "pred_annotation")]
     say(f"Done in {time.time() - t0:.1f} s")
     return {"meta": {"tool": "epg_inventory.py", "version": VERSION, "created": datetime.now().isoformat(timespec="seconds"),
                      "roots": [os.path.abspath(r) for r in roots], "python": sys.version.split()[0],
-                     "numpy": bool(np), "hashed": do_hash, "signal_stats": bool(do_stats and np)},
-            "files": files, "recordings": recordings, "annotations": annotations, "matches": matches,
-            "other_files": other}
+                     "numpy": np is not None, "hashed": do_hash, "signal_stats": bool(do_stats and np is not None)},
+            "recordings": recs, "annotations": anas, "sessions": sessions,
+            "other_files": [{"rel": f["rel"], "kind": f["kind"], "size": f["size"]} for f in other],
+            "n_files": len(files)}
 
 
-def fingerprint(recordings, annotations, matches, say):
-    """1) For each best pairing, does the .ANA voltage column agree with the signal?
-    2) For annotations without a name match (in any folder), search recordings that
-       have no annotation yet, in every scanned folder, by voltage agreement."""
-    cache = SignalCache()
-    rec_by_id = {r["id"]: r for r in recordings}
-    ana_by_id = {a["id"]: a for a in annotations}
-    for m in sorted(matches, key=lambda m: m["recording_id"]):
-        if m["choice"] > 3:
+# ============================================================================ pairing
+
+def _folder_bonus(ana_dir: str, rec_dir: str) -> float:
+    """Evidence from folder layout: same folder, <X>_ANA next to X, or annotations
+    folder whose name shares words with the recording folder path."""
+    if os.path.normcase(ana_dir) == os.path.normcase(rec_dir):
+        return 1.0
+    a_parent, a_name = os.path.split(ana_dir)
+    m = re.match(r"^(.*?)[ _-]*ana$", a_name, re.I)
+    if m:
+        target = os.path.normcase(os.path.join(a_parent, m.group(1)))
+        if os.path.normcase(rec_dir).startswith(target):
+            return 1.0
+    return 0.0
+
+
+def pair(recs, anas):
+    by_ds = defaultdict(list)
+    for r in recs:
+        by_ds[(r["root"], r["dataset"])].append(r)
+    taken = {}
+
+    def link(a, r, reason, kind):
+        a["recording"], a["pair_reason"], a["pair_kind"] = r["id"], reason, kind
+        r["annotation"], r["pair_reason"], r["pair_kind"] = a["id"], reason, kind
+        taken[r["id"]] = a["id"]
+
+    manual = [a for a in anas if not a["is_prediction"]]
+
+    # step 1: same name (case-insensitive, trailing _ ignored); prefer the copy whose folder fits
+    for a in manual:
+        cands = [r for r in by_ds[(a["root"], a["dataset"])] if simple_key(r["stem"]) == simple_key(a["stem"])
+                 and r["id"] not in taken]
+        if not cands:
             continue
-        a = ana_by_id[m["annotation_id"]]
-        if not a["has_voltages"]:
-            m["voltage_r"] = None
-            continue
-        r, n = voltage_fingerprint(a["_rows"], cache.get(rec_by_id[m["recording_id"]]))
-        m["voltage_r"] = None if r is None else round(r, 3)
-    # re-rank an annotation's name candidates when the voltage check is decisive
-    by_ana = defaultdict(list)
-    for m in matches:
-        by_ana[m["annotation_id"]].append(m)
-    for ms in by_ana.values():
-        if any((m.get("voltage_r") or -1) >= 0.9 for m in ms):
-            ms.sort(key=lambda m: -(m.get("voltage_r") if m.get("voltage_r") is not None else -1))
-            for i, m in enumerate(ms):
-                m["choice"] = i + 1
-    best = {m["annotation_id"]: m for m in matches if m["choice"] == 1}
-    contradicted = {aid for aid, m in best.items() if m.get("voltage_r") is not None and m["voltage_r"] < 0.5}
-    paired = {m["recording_id"] for aid, m in best.items() if aid not in contradicted}
-    orphans = [a for a in annotations if not a["is_prediction"] and a["has_voltages"]
-               and (a["id"] not in best or a["id"] in contradicted)]
-    pool = [r for r in recordings if r["id"] not in paired]
-    if orphans and pool:
-        say(f"  searching {len(pool)} unannotated recording(s) for {len(orphans)} unmatched annotation(s)…")
-    hits_by_ana = defaultdict(list)
-    for r in pool:                       # each recording is read once
-        sig = None
-        for a in orphans:
-            end = a["end_time"] if a["end_time"] is not None else (a["last_time"] or 0)
-            if r["duration_s"] and end > r["duration_s"] + 120:
-                continue
-            if sig is None:
-                sig = cache.get(r)
-            rr, n = voltage_fingerprint(a["_rows"], sig)
-            if rr is not None and rr >= 0.9:
-                hits_by_ana[a["id"]].append((rr, r))
-    for a in orphans:
-        hits = hits_by_ana.get(a["id"], [])
-        hits.sort(key=lambda x: -x[0])
-        if hits and a["id"] in contradicted:       # the signal evidence outranks the misleading name
-            n_hits = min(3, len(hits))
-            for m in by_ana[a["id"]]:
-                m["choice"] += n_hits
-                m["note"] = "name matches but .ANA voltages do not fit this recording"
-        for i, (rr, r) in enumerate(hits[:3]):
-            dur, delta = duration_check(r, a)
-            matches.append({"annotation_id": a["id"], "recording_id": r["id"], "choice": i + 1, "tier": "signal",
-                            "name_score": round(similarity(a["norm"], r["norm"]), 3), "duration_check": dur,
-                            "end_minus_length_s": delta, "folder_distance": None,
-                            "epg_studio_finds_it": epg_studio_would_find(r, a), "voltage_r": round(rr, 3),
-                            "other_folder": r["root"] != a["root"],
-                            "note": ("signal fits this recording; the file name points elsewhere"
-                                     if a["id"] in contradicted else "")})
-
-
-TIER_ORDER = {"exact": 0, "case": 1, "underscore": 2, "normalized": 3, "fuzzy": 4, "signal": 5}
-
-
-def resolve_conflicts(matches):
-    """When several annotations pick the same recording, keep the strongest claim
-    (voltage agreement first, then name tier, then duration) and flag the others."""
-    best = [m for m in matches if m["choice"] == 1]
-    claimed = defaultdict(list)
-    for m in best:
-        m.pop("conflict", None)
-        claimed[m["recording_id"]].append(m)
-    for rid, ms in claimed.items():
-        if len(ms) > 1:
-            ms.sort(key=lambda m: (-(m.get("voltage_r") if m.get("voltage_r") is not None else 0),
-                                   TIER_ORDER[m["tier"]], m["duration_check"] != "ok"))
-            for m in ms[1:]:
-                m["conflict"] = f"recording also claimed by {ms[0]['annotation_id']}"
-
-
-def epg_studio_would_find(rec, ana) -> bool:
-    """Mirror of EPG Studio's search: same folder, sibling <dir>_ANA, or ANA/_ANA subfolder,
-    exact name or trailing underscores ignored."""
-    rd = os.path.normcase(rec["dir"])
-    candidates = {rd, os.path.normcase(rec["dir"].rstrip("/\\") + "_ANA"),
-                  os.path.normcase(os.path.join(rec["dir"], "ANA")), os.path.normcase(os.path.join(rec["dir"], "_ANA"))}
-    if os.path.normcase(ana["dir"]) not in candidates:
-        return False
-    return ana["stem"].lower() == rec["stem"].lower() or ana["stem"].lower().rstrip("_") == rec["stem"].lower().rstrip("_")
-
-
-def duration_check(rec, ana):
-    """Compare an annotation's time span with the recording length."""
-    if not rec["duration_s"]:
-        return "unknown", None
-    end = ana["end_time"] if ana["end_time"] is not None else ana["last_time"]
-    if end is None:
-        return "unknown", None
-    delta = round(end - rec["duration_s"], 2)
-    if abs(delta) <= 60:
-        return "ok", delta
-    if end < rec["duration_s"]:
-        return "ana_shorter", delta          # annotated only part (or ended early)
-    return "ana_longer", delta               # annotation beyond recording: wrong pairing or missing hours
-
-
-def match(recordings, annotations):
-    """Pair annotations with recordings. Tiers, best first:
-    exact, case, underscore, normalized, fuzzy (name similarity >= 0.80). Ties are
-    broken by duration agreement and by proximity in the folder tree."""
-    by_root_stem = defaultdict(list)
-    for r in recordings:
-        by_root_stem[r["root"]].append(r)
-    out = []
-    for a in annotations:
-        if a["is_prediction"]:
-            continue
-        cands = []
-        for r in recordings:
-            if r["root"] != a["root"]:
-                continue          # pair within the same dataset copy; cross-copy duplicates handled separately
-            if a["stem"] == r["stem"]:
-                tier, score = "exact", 1.0
-            elif a["stem"].lower() == r["stem"].lower():
-                tier, score = "case", 0.99
-            elif a["stem"].lower().rstrip("_ ") == r["stem"].lower().rstrip("_ "):
-                tier, score = "underscore", 0.98
-            elif a["norm"] and a["norm"] == r["norm"]:
-                tier, score = "normalized", 0.95
-            else:
-                score = similarity(a["norm"], r["norm"])
-                if score < 0.80:
-                    continue
-                tier = "fuzzy"
-            dur, delta = duration_check(r, a)
-            # folder distance: 0 same dir, 1 sibling/child, 2+ further
-            ca, cr = a["dir"].split(os.sep), r["dir"].split(os.sep)
-            common = len(os.path.commonprefix([ca, cr]))
-            dist = (len(ca) - common) + (len(cr) - common)
-            rank = score + (0.03 if dur == "ok" else 0) - 0.005 * dist
-            cands.append({"rec": r, "tier": tier, "score": round(score, 3), "dur": dur, "delta": delta, "dist": dist,
-                          "rank": rank})
-        if not cands:                      # nothing in its own dataset copy: look in the other folders
-            for r in recordings:
-                if r["root"] == a["root"]:
-                    continue
-                if a["norm"] and a["norm"] == r["norm"]:
-                    tier, score = "normalized", 0.95
-                elif a["stem"].lower().rstrip("_ ") == r["stem"].lower().rstrip("_ "):
-                    tier, score = "underscore", 0.98
-                else:
-                    continue
-                dur, delta = duration_check(r, a)
-                cands.append({"rec": r, "tier": tier, "score": score, "dur": dur, "delta": delta, "dist": None,
-                              "rank": score - 0.1, "other_folder": True})
-        cands.sort(key=lambda c: -c["rank"])
-        for i, c in enumerate(cands[:3]):
-            r = c["rec"]
-            out.append({"annotation_id": a["id"], "recording_id": r["id"], "choice": i + 1, "tier": c["tier"],
-                        "name_score": c["score"], "duration_check": c["dur"], "end_minus_length_s": c["delta"],
-                        "folder_distance": c["dist"], "epg_studio_finds_it": epg_studio_would_find(r, a),
-                        "other_folder": c.get("other_folder", False)})
-    return out
-
-
-# --------------------------------------------------------------------------- reporting
-
-def collapse_hours(names):
-    """['a.D01','a.D02','a.D03','b.D01'] -> ['a.D01–D03 (3 files)', 'b.D01']"""
-    groups = defaultdict(list)
-    singles = []
-    for n in names:
-        base, ext = os.path.splitext(n)
-        m = HOUR_RE.match(ext)
-        if m:
-            groups[(base, m.group(1))].append(int(m.group(2)))
+        cands.sort(key=lambda r: (-_folder_bonus(a["dir"], r["dir"]),
+                                  -len(name_words(os.path.basename(r["dir"])) & name_words(r["base"])),
+                                  len(os.path.relpath(r["dir"], a["dir"]))))
+        r = cands[0]
+        if a["stem"] == r["stem"]:
+            why = "same name"
+        elif a["stem"].lower() == r["stem"].lower():
+            why = "same name (different capitalisation)"
         else:
-            singles.append(n)
-    out = []
-    for (base, k), hs in sorted(groups.items()):
-        hs.sort()
-        gap = sorted(set(range(1, hs[-1] + 1)) - set(hs))
-        label = f"{base}.{k}{hs[0]:02d}" if len(hs) == 1 else f"{base}.{k}{hs[0]:02d}–{k}{hs[-1]:02d} ({len(hs)} files)"
-        if gap:
-            label += "  [missing " + ",".join(f"{k}{g:02d}" for g in gap) + "]"
-        out.append(label)
-    return out + singles
+            why = "same name (trailing underscore)"
+        link(a, r, why, "name")
+        if len(cands) > 1:
+            others = ", ".join(os.path.join(x["rel_dir"]) for x in cands[1:])
+            a["warnings"].append(f"this recording name exists in {len(cands)} folders; paired with the copy in "
+                                 f"{r['rel_dir']} (other: {others})")
+
+    # step 1b: same name after normalising (copy markers, _ANA suffix, separators, leading zeros)
+    for a in manual:
+        if a["recording"] is not None:
+            continue
+        key = normalized_key(a["stem"])
+        cands = [r for r in by_ds[(a["root"], a["dataset"])] if r["id"] not in taken and normalized_key(r["stem"]) == key]
+        if len(cands) == 1:
+            link(a, cands[0], "same name after normalising (separators, leading zeros, copy/_ANA suffixes)", "normalized")
+        elif len(cands) > 1:
+            a["warnings"].append(f"{len(cands)} recordings match this name after normalising; not paired automatically")
+
+    # step 2: session-level pairing for the rest
+    rest = [a for a in manual if a["recording"] is None]
+    ana_groups = defaultdict(list)
+    for a in rest:
+        ana_groups[(a["root"], a["dataset"], a["dir"], a["base"].lower())].append(a)
+    for (root, ds, adir, _), group in sorted(ana_groups.items()):
+        rep = group[0]
+        a_dates = parse_dates(rep["base"])
+        a_words = name_words(rep["base"])
+        a_zt = zt_of(rep["base"])
+        sessions = defaultdict(list)
+        for r in by_ds[(root, ds)]:
+            sessions[(r["dir"], r["base"].lower())].append(r)
+        scored = []
+        for (rdir, _), srecs in sessions.items():
+            r0 = srecs[0]
+            r_dates = session_dates(r0)
+            r_words = name_words(r0["base"]) | name_words(os.path.basename(rdir))
+            if a_dates and r_dates and not dates_agree(a_dates, r_dates):
+                continue
+            chans = {r["channel"]: r for r in srecs}
+            need = {a["channel"] for a in group}
+            covered = sum(1 for c in need if c in chans and chans[c]["id"] not in taken)
+            if covered == 0:
+                continue
+            shared = a_words & r_words
+            jacc = len(shared) / max(1, len(a_words | (name_words(r0["base"]))))
+            score = (3.0 if (a_dates and r_dates) else 0.0) + 2.0 * jacc + _folder_bonus(adir, rdir) \
+                + covered / len(need)
+            if not a_dates and not shared:
+                continue                                    # no evidence at all
+            scored.append((score, rdir, srecs, chans, shared, r_dates))
+        if not scored:
+            continue
+        scored.sort(key=lambda x: -x[0])
+        best = scored[0]
+        ambiguous = len(scored) > 1 and scored[1][0] >= best[0] - 0.25
+        score, rdir, srecs, chans, shared, r_dates = best
+        bits = []
+        if a_dates and r_dates:
+            bits.append(f"date {date_text(a_dates & r_dates or a_dates)}")
+        if shared:
+            bits.append("words " + "+".join(sorted(shared)))
+        if _folder_bonus(adir, rdir):
+            bits.append("folder")
+        reason = f"same session ({', '.join(bits)}) and channel"
+        for a in group:
+            r = chans.get(a["channel"])
+            if r is None or r["id"] in taken:
+                continue
+            link(a, r, reason, "session")
+            r_zt = zt_of(r["base"]) if zt_of(r["base"]) is not None else zt_of(os.path.basename(r["dir"]))
+            if a_zt is not None and r_zt is not None and a_zt != r_zt:
+                a["warnings"].append(f"ZT/CT differs: annotation says {a_zt}, recording says {r_zt}")
+            if ambiguous:
+                alt = scored[1][2][0]
+                a["warnings"].append(f"another session fits almost as well: {os.path.join(alt['rel_dir'], alt['base'])}")
+
+    # suggestions for annotations still unpaired (never paired automatically)
+    for a in manual:
+        if a["recording"] is not None:
+            continue
+        import difflib
+        a_words, a_dates = name_words(a["base"]), parse_dates(a["base"])
+        akey = normalized_key(a["stem"])
+        sugg = []
+        for r in by_ds[(a["root"], a["dataset"])]:
+            if a["channel"] is not None and r["channel"] != a["channel"]:
+                continue
+            w = len(a_words & name_words(r["base"]))
+            d = bool(a_dates and dates_agree(a_dates, session_dates(r)))
+            sim = difflib.SequenceMatcher(None, akey, normalized_key(r["stem"])).ratio()
+            if w or d or sim >= 0.75:
+                sugg.append((d, round(sim, 2), r["id"] not in taken, w, r))
+        sugg.sort(key=lambda x: (-x[0], -x[2], -x[1], -x[3]))
+        sugg = [(d, w, free, r) for d, _, free, w, r in sugg]
+        a["suggestions"] = [f"{os.path.join(r['rel_dir'], r['stem'])}" + (" (already annotated)" if not free else "")
+                            for _, _, free, r in sugg[:3]]
 
 
-def write_tree(path, inv, max_entries=400):
-    by_dir = defaultdict(list)
-    for f in inv["files"]:
-        by_dir[f["dir"]].append(f)
+def check_pairs(recs, anas):
+    rec_by_id = {r["id"]: r for r in recs}
+    for a in anas:
+        if not a["recording"]:
+            continue
+        r = rec_by_id[a["recording"]]
+        end = a["end_time"] if a["end_time"] is not None else a["last_time"]
+        if end and r["duration_s"]:
+            delta = end - r["duration_s"]
+            a["end_minus_length_s"] = round(delta, 1)
+            if delta > 60:
+                a["warnings"].append(f"annotation runs {delta / 60:.0f} min past the end of the recording")
+            elif delta < -600:
+                a["warnings"].append(f"annotation ends {-delta / 60:.0f} min before the recording does")
+    per_dir = defaultdict(set)
+    for r in recs:
+        per_dir[r["dir"]].add(r["base"].lower())
+    sess = defaultdict(list)
+    for r in recs:
+        sess[(r["dir"], r["base"].lower())].append(r)
+    for rs in sess.values():
+        if len(rs) < 2:
+            continue
+        typical = Counter(len(r["hours"]) for r in rs).most_common(1)[0][0]
+        for r in rs:
+            if len(r["hours"]) != typical:
+                r["flags"].append(f"{len(r['hours'])} hour files ({r['hours'][0]:02d}–{r['hours'][-1]:02d}); "
+                                  f"other channels of this session have {typical}")
+    for r in recs:
+        msg = folder_date_conflict(r, len(per_dir[r["dir"]]))
+        if msg and msg not in r["flags"]:
+            r["flags"].append(msg)
+    # would EPG Studio's loader (same folder, <folder>_ANA, ANA/ subfolder; exact name or trailing _) find it?
+    for a in anas:
+        if not a["recording"]:
+            continue
+        r = rec_by_id[a["recording"]]
+        dirs = {os.path.normcase(x) for x in (r["dir"], r["dir"].rstrip("/\\") + "_ANA", os.path.join(r["dir"], "ANA"),
+                                              os.path.join(r["dir"], "_ANA"))}
+        a["epg_studio_finds"] = (os.path.normcase(a["dir"]) in dirs and simple_key(a["stem"]) == simple_key(r["stem"]))
+
+
+def build_sessions(recs, anas):
+    ana_by_id = {a["id"]: a for a in anas}
+    groups = defaultdict(list)
+    for r in recs:
+        groups[(r["root"], r["dataset"], r["rel_dir"], r["base"])].append(r)
+    sessions = []
+    for (root, ds, rel_dir, base), rs in sorted(groups.items(), key=lambda kv: (kv[0][1].lower(), kv[0][2].lower(), kv[0][3].lower())):
+        rs.sort(key=lambda r: (r["channel"] is None, r["channel"] or 0, r["stem"]))
+        ana_bases = sorted({ana_by_id[r["annotation"]]["base"] for r in rs if r["annotation"]})
+        kinds = Counter(r.get("pair_kind") for r in rs if r["annotation"])
+        hours = Counter(len(r["hours"]) for r in rs)
+        sessions.append({"root": root, "dataset": ds, "rel_dir": rel_dir, "base": base,
+                         "channels": [r["channel"] for r in rs], "recordings": [r["id"] for r in rs],
+                         "annotated": [r["channel"] for r in rs if r["annotation"]],
+                         "unannotated": [r["channel"] for r in rs if not r["annotation"]],
+                         "annotation_names": ana_bases, "by_name": kinds.get("name", 0), "by_session": kinds.get("session", 0),
+                         "typical_hours": hours.most_common(1)[0][0],
+                         "flagged": [r["channel"] for r in rs if r["flags"]]})
+    return sessions
+
+
+# ============================================================================ reports
+
+def channel_grid(sess, rec_by_id):
+    cells = []
+    for rid in sess["recordings"]:
+        r = rec_by_id[rid]
+        label = f"{r['channel']}" if r["channel"] is not None else r["stem"]
+        if r["annotation"]:
+            mark = "✓" if r.get("pair_kind") == "name" else "≈"
+        else:
+            mark = "·"
+        if r["flags"]:
+            mark += "!"
+        cells.append(f"{label}{mark}")
+    return " ".join(cells)
+
+
+def write_summary(path, inv):
+    recs, anas, sessions = inv["recordings"], inv["annotations"], inv["sessions"]
+    rec_by_id = {r["id"]: r for r in recs}
+    ana_by_id = {a["id"]: a for a in anas}
+    manual = [a for a in anas if not a["is_prediction"]]
+    L = ["# EPG dataset inventory", "",
+         f"{inv['meta']['created']} · epg_inventory.py {VERSION} · {inv['n_files']} files · "
+         f"hashing {'on' if inv['meta']['hashed'] else 'off'} · signal checks {'on' if inv['meta']['signal_stats'] else 'off'}", ""]
+    for r in inv["meta"]["roots"]:
+        L.append(f"Scanned: `{r}`")
+    L.append("")
+
+    # ---------- overview
+    L += ["## Overview", "",
+          "| Dataset | Sessions | Recordings | Hours | .ANA | Paired by name | Paired by session | .ANA unpaired | Recordings without .ANA | Flagged recordings |",
+          "|---|---|---|---|---|---|---|---|---|---|"]
+    dss = sorted({(r["root"], r["dataset"]) for r in recs} | {(a["root"], a["dataset"]) for a in manual},
+                 key=lambda x: x[1].lower())
+    tot = Counter()
+    for root, ds in dss:
+        rr = [r for r in recs if (r["root"], r["dataset"]) == (root, ds)]
+        aa = [a for a in manual if (a["root"], a["dataset"]) == (root, ds)]
+        row = Counter(sessions=sum(1 for s in sessions if (s["root"], s["dataset"]) == (root, ds)), recs=len(rr),
+                      hours=sum(r["duration_s"] for r in rr) / 3600, anas=len(aa),
+                      byname=sum(1 for a in aa if a.get("pair_kind") in ("name", "normalized")),
+                      bysess=sum(1 for a in aa if a.get("pair_kind") == "session"),
+                      unp=sum(1 for a in aa if not a["recording"]), noana=sum(1 for r in rr if not r["annotation"]),
+                      flagged=sum(1 for r in rr if r["flags"]))
+        tot.update(row)
+        label = ds if len(inv["meta"]["roots"]) == 1 else f"{os.path.basename(root)}/{ds}"
+        L.append(f"| {label} | {row['sessions']} | {row['recs']} | {row['hours']:.0f} | {row['anas']} | {row['byname']} | "
+                 f"{row['bysess']} | {row['unp'] or ''} | {row['noana'] or ''} | {row['flagged'] or ''} |")
+    L.append(f"| **Total** | {tot['sessions']} | {tot['recs']} | {tot['hours']:.0f} | {tot['anas']} | {tot['byname']} | "
+             f"{tot['bysess']} | {tot['unp']} | {tot['noana']} | {tot['flagged']} |")
+    L += ["", "*Paired by name*: identical names (ignoring case and trailing `_`). *Paired by session*: the .ANA name "
+          "was written differently (e.g. `0zt_22-10-01-ch3` for `8hr_0zt_2022-10-01-ch3`) but its date, words and "
+          "folder identify the recording session, and the channel number matches. Names that differ only in "
+          "separators, leading zeros or `(1)`/`_ANA`/copy suffixes count as *by name* but are listed for renaming.", ""]
+
+    nf = [a for a in manual if a["recording"] and not a.get("epg_studio_finds")]
+    if nf:
+        per = Counter(a["dataset"] for a in nf)
+        L += [f"**EPG Studio:** {len(nf)} paired .ANA file(s) would not be found by EPG Studio's loader, which looks "
+              "in the recording's folder, a `<folder>_ANA` folder next to it, or an `ANA` subfolder, by name: "
+              + ", ".join(f"{k} {v}" for k, v in per.most_common()) + ". Renaming (below) and/or moving them next "
+              "to their recordings fixes this.", ""]
+
+    # ---------- things to fix
+    fixes = [a for a in manual if a.get("pair_kind") in ("session", "normalized")]
+    warn = [a for a in manual if a["warnings"]]
+    unp = [a for a in manual if not a["recording"]]
+    L += ["## To review", ""]
+    if unp:
+        L += [f"### .ANA files with no recording ({len(unp)})", "",
+              "| .ANA | Closest recordings (same channel) |", "|---|---|"]
+        for a in unp:
+            L.append(f"| `{os.path.join(a['rel_dir'], a['file'])}` | {'; '.join(f'`{s}`' for s in a.get('suggestions', [])) or 'none found'} |")
+        L.append("")
+    if warn:
+        L += [f"### Pairings with a warning ({len(warn)})", ""]
+        by_msg = defaultdict(list)
+        for a in warn:
+            for w in a["warnings"]:
+                key = re.sub(r"\d+ min", "N min", w)
+                by_msg[key].append((a, w))
+        for key, items in sorted(by_msg.items(), key=lambda kv: -len(kv[1])):
+            L.append(f"- **{key}** ({len(items)})")
+            for a, w in items[:12]:
+                r = rec_by_id[a["recording"]]
+                L.append(f"    - `{os.path.join(a['rel_dir'], a['file'])}` → `{os.path.join(r['rel_dir'], r['stem'])}`"
+                         + (f": {w}" if w != key else ""))
+            if len(items) > 12:
+                L.append(f"    - … {len(items) - 12} more (annotations.csv)")
+        L.append("")
+    if fixes:
+        L += [f"### Annotations to rename ({len(fixes)})", "",
+              "Paired by session but named differently from their recording. Renaming them to the recording's "
+              "name makes the pairing unambiguous for every tool. `fix_plan.csv` lists these as actions.", ""]
+        grp = defaultdict(list)
+        for a in fixes:
+            r = rec_by_id[a["recording"]]
+            grp[(a["rel_dir"], a["base"], r["rel_dir"], r["base"], a["pair_reason"])].append((a, r))
+        L += ["| .ANA folder | .ANA name | Recording session | Channels | Why |", "|---|---|---|---|---|"]
+        for (ad, ab, rd, rb, why), items in sorted(grp.items()):
+            chs = ",".join(str(a["channel"]) for a, _ in sorted(items, key=lambda x: x[0]["channel"] or 0)
+                           if a["channel"] is not None)
+            L.append(f"| `{ad}` | `{ab}` | `{os.path.join(rd, rb)}` | {chs or '–'} | "
+                     f"{why.replace('same session ', '').replace(' and channel', '')} |")
+        L.append("")
+    flagged_recs = [r for r in recs if r["flags"]]
+    if flagged_recs:
+        L += [f"### Recording flags ({len(flagged_recs)})", ""]
+        by_flag = defaultdict(list)
+        for r in flagged_recs:
+            for f in r["flags"]:
+                by_flag[re.sub(r"\d+/\d+", "N", re.sub(r"[\w .()-]+\.(D|A)\d+", "<file>", f))].append((r, f))
+        for key, items in sorted(by_flag.items(), key=lambda kv: -len(kv[1])):
+            L.append(f"- **{key}** ({len(items)})")
+            for r, f in items[:10]:
+                tag = " (annotated)" if r["annotation"] else " (no .ANA)"
+                L.append(f"    - `{os.path.join(r['rel_dir'], r['stem'])}`{tag}: {f}")
+            if len(items) > 10:
+                L.append(f"    - … {len(items) - 10} more (recordings.csv)")
+        L.append("")
+    dup = [r for r in recs if r["identical_to"]]
+    if dup and inv["meta"]["hashed"]:
+        L += [f"### Identical recordings in more than one place ({len(dup)})", ""]
+        seen = set()
+        for r in dup:
+            key = r["content_hash"]
+            if key in seen:
+                continue
+            seen.add(key)
+            L.append(f"- `{os.path.join(r['rel_dir'], r['stem'])}` = " + ", ".join(f"`{x}`" for x in r["identical_to"]))
+        L.append("")
+    names = defaultdict(list)
+    for r in recs:
+        names[(r["root"], r["dataset"], r["stem"].lower())].append(r)
+    same_name = [v for v in names.values() if len(v) > 1 and len({r["content_hash"] for r in v}) > 1]
+    if same_name:
+        L += [f"### Different recordings with the same name ({len(same_name)})", "",
+              "Same file name in different folders but different content: a clash waiting to happen.", ""]
+        for v in same_name[:40]:
+            L.append("- " + ", ".join(f"`{os.path.join(r['rel_dir'], r['stem'])}`" for r in v))
+        L.append("")
+    bad_ana = [a for a in manual if a["parse_error"] or a["non_monotonic"] or a["unknown_codes"]]
+    if bad_ana:
+        L += [f"### Unreadable or malformed .ANA ({len(bad_ana)})", ""]
+        for a in bad_ana:
+            bits = [a["parse_error"]] if a["parse_error"] else []
+            if a["non_monotonic"]:
+                bits.append(f"{a['non_monotonic']} times out of order")
+            if a["unknown_codes"]:
+                bits.append(f"unknown codes {a['unknown_codes']}")
+            L.append(f"- `{os.path.join(a['rel_dir'], a['file'])}`: {'; '.join(bits)}")
+        L.append("")
+    rules = Counter()
+    for a in manual:
+        for i in a["rule_issues"]:
+            rules[i] += 1
+    n_rule = sum(1 for a in manual if a["rule_issues"])
+    if n_rule:
+        L += [f"### Annotation rule issues ({n_rule} files)", "",
+              "DiscoEPG guidelines (pd subphases count as pd). Most common: " +
+              ", ".join(f"{k} ×{v}" for k, v in rules.most_common(8)) + ". Per-file details in annotations.csv.", ""]
+
+    # ---------- session grid
+    L += ["## Sessions", "",
+          "One line per acquisition session. Channels: **✓** annotated (same name) · **≈** annotated (paired by "
+          "session) · **·** no annotation · **!** recording flagged (see Recording flags).", ""]
+    cur = None
+    for s in sessions:
+        ds = s["dataset"] if len(inv["meta"]["roots"]) == 1 else f"{os.path.basename(s['root'])}/{s['dataset']}"
+        if ds != cur:
+            cur = ds
+            ss = [x for x in sessions if x["dataset"] == s["dataset"] and x["root"] == s["root"]]
+            n_ch = sum(len(x["channels"]) for x in ss)
+            n_ann = sum(len(x["annotated"]) for x in ss)
+            L += ["", f"### {ds}  ({len(ss)} sessions, {n_ann}/{n_ch} recordings annotated)", "",
+                  "| Folder | Session | Channels | .ANA name(s) | Hours |", "|---|---|---|---|---|"]
+        rel = s["rel_dir"][len(s["dataset"]):].lstrip("\\/") if s["rel_dir"].startswith(s["dataset"]) else s["rel_dir"]
+        anames = ", ".join(f"`{n}`" for n in s["annotation_names"] if n.lower() != s["base"].lower())
+        L.append(f"| {rel or '.'} | `{s['base']}` | {channel_grid(s, rec_by_id)} | {anames} | {s['typical_hours']} |")
+    L.append("")
+    n_ascii = sum(1 for r in recs if r.get("ascii_export"))
+    if n_ascii:
+        L += [f"{n_ascii} recording(s) also have an ASCII export (.A0x) next to the binary .D0x files; the binary "
+              "files are used and the .A0x copies are listed as `ascii_export` in recordings.csv.", ""]
+    other = Counter(f["kind"] for f in inv["other_files"])
+    L += ["## Other files", "", ", ".join(f"{k}: {v}" for k, v in sorted(other.items())) or "none", ""]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(L))
+
+
+def write_tree(path, inv):
+    """Compact tree: hourly files collapsed, sessions summarised."""
+    rec_by_dir = defaultdict(list)
+    for r in inv["recordings"]:
+        rec_by_dir[r["dir"]].append(r)
+    ana_by_dir = defaultdict(list)
+    for a in inv["annotations"]:
+        ana_by_dir[a["dir"]].append(a)
     with open(path, "w", encoding="utf-8") as out:
         for root in inv["meta"]["roots"]:
             out.write(f"{root}\n")
@@ -658,189 +903,71 @@ def write_tree(path, inv, max_entries=400):
                 subdirs[:] = sorted(s for s in subdirs if s not in SKIP_DIRS and not s.startswith("."))
                 depth = 0 if d == root else os.path.relpath(d, root).count(os.sep) + 1
                 ind = "    " * depth
-                fs = by_dir.get(d, [])
+                rs, aa = rec_by_dir.get(d, []), ana_by_dir.get(d, [])
                 if d != root:
-                    n_sig = sum(1 for f in fs if f["kind"].startswith("signal"))
-                    n_ana = sum(1 for f in fs if f["kind"] in ("annotation", "pred_annotation"))
-                    out.write(f"{'    ' * (depth - 1)}{os.path.basename(d)}/   "
-                              f"[{len(fs)} files, {n_sig} signal, {n_ana} .ANA, {human(sum(f['size'] for f in fs))}]\n")
-                entries = collapse_hours([f["name"] for f in fs])
-                for e in entries[:max_entries]:
-                    out.write(f"{ind}  {e}\n")
-                if len(entries) > max_entries:
-                    out.write(f"{ind}  … {len(entries) - max_entries} more\n")
+                    out.write(f"{'    ' * (depth - 1)}{os.path.basename(d)}/  [{len(rs)} recordings, {len(aa)} .ANA]\n")
+                sess = defaultdict(list)
+                for r in rs:
+                    sess[r["base"]].append(r)
+                for base, items in sorted(sess.items()):
+                    chs = [r["channel"] for r in items if r["channel"] is not None]
+                    hrs = Counter(len(r["hours"]) for r in items).most_common(1)[0][0]
+                    ann = sum(1 for r in items if r["annotation"])
+                    label = f"-ch{','.join(map(str, sorted(chs)))}" if chs else ""
+                    out.write(f"{ind}  {base}{label}  ({hrs} h, {ann}/{len(items)} annotated)\n")
+                asess = defaultdict(list)
+                for a in aa:
+                    asess[a["base"]].append(a)
+                for base, items in sorted(asess.items()):
+                    chs = sorted(a["channel"] for a in items if a["channel"] is not None)
+                    out.write(f"{ind}  {base}" + (f"-ch{','.join(map(str, chs))}" if chs else "") + ".ANA\n")
             out.write("\n")
 
 
-def write_csv(path, rows, columns):
+def write_csv(path, rows, cols):
     with open(path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
         for r in rows:
-            w.writerow({k: (json.dumps(v) if isinstance(v, (list, dict)) else v) for k, v in r.items()})
+            w.writerow({k: ("; ".join(map(str, v)) if isinstance(v, list) else
+                            json.dumps(v) if isinstance(v, dict) else v) for k, v in r.items()})
 
 
-def write_summary(path, inv):
-    recs, anas, ms = inv["recordings"], inv["annotations"], inv["matches"]
-    rec_by_id = {r["id"]: r for r in recs}
-    ana_by_id = {a["id"]: a for a in anas}
-    best = {m["annotation_id"]: m for m in ms if m["choice"] == 1}
-    paired_recs = {m["recording_id"] for m in best.values() if not m.get("conflict")}
-    L = [f"# EPG dataset inventory", "",
-         f"Created {inv['meta']['created']} with epg_inventory.py {VERSION} "
-         f"(hashing {'on' if inv['meta']['hashed'] else 'off'}, signal checks {'on' if inv['meta']['signal_stats'] else 'off'})", ""]
-
-    # per root overview
-    L += ["## Folders scanned", "", "| Folder | Files | Recordings | Hours of signal | .ANA (manual) | _pred.ANA | Paired | Recordings without .ANA | .ANA without recording |",
-          "|---|---|---|---|---|---|---|---|---|"]
-    for root in inv["meta"]["roots"]:
-        rr = [r for r in recs if r["root"] == root]
-        aa = [a for a in anas if a["root"] == root]
-        man = [a for a in aa if not a["is_prediction"]]
-        prs = [a for a in aa if a["is_prediction"]]
-        paired = [a for a in man if a["id"] in best and not best[a["id"]].get("conflict")]
-        unpaired_r = [r for r in rr if r["id"] not in paired_recs]
-        L.append(f"| `{root}` | {sum(1 for f in inv['files'] if f['root'] == root)} | {len(rr)} | "
-                 f"{sum(r['duration_s'] or 0 for r in rr) / 3600:.1f} | {len(man)} | {len(prs)} | {len(paired)} | "
-                 f"{len(unpaired_r)} | {len(man) - len(paired)} |")
-    L.append("")
-
-    # pairing quality
-    tiers = Counter(m["tier"] for m in best.values())
-    L += ["## How annotations were paired", "",
-          "Tiers: exact name → different case → trailing underscore → normalized name (separators, leading zeros, "
-          "suffixes like `_ANA`, `(1)`, `copy`, stacked extensions) → fuzzy name (similarity ≥ 0.80). "
-          "Each pairing is also checked against duration (ANA end time vs recording length).", ""]
-    L += [f"- **{t}**: {tiers.get(t, 0)}" for t in ("exact", "case", "underscore", "normalized", "fuzzy", "signal")]
-    L += ["", "*signal* = no usable name match; paired because the voltages written in the .ANA (3rd column) agree "
-          "with the recording's signal at those times (Pearson r ≥ 0.9). `voltage r` below is that agreement for "
-          "every pairing: near 1 confirms the pairing, low values mean the name matches but the signal does not.", ""]
-    vr = [m.get("voltage_r") for m in best.values() if m.get("voltage_r") is not None]
-    if vr:
-        L.append(f"- Voltage check available for {len(vr)} pairing(s); {sum(1 for x in vr if x >= 0.9)} confirm (r ≥ 0.9), "
-                 f"{sum(1 for x in vr if x < 0.5)} contradict (r < 0.5)")
-    not_found = [m for m in best.values() if not m["epg_studio_finds_it"] and not m.get("conflict")]
-    L += [f"- Pairs EPG Studio would **not** find with its current search rules: **{len(not_found)}**", ""]
-
-    def ana_row(a, m=None):
-        r = rec_by_id.get(m["recording_id"]) if m else None
-        if not r:
-            return f"| `{os.path.join(a['rel_dir'], a['file'])}` | – | – | – | – |"
-        vr = m.get("voltage_r")
-        vtxt = "n/a" if vr is None else (f"**{vr}** ✗" if vr < 0.5 else f"{vr}")
-        loc = f"`{os.path.join(os.path.basename(r['root']), r['rel_dir'], r['stem'])}`" if m.get("other_folder") \
-            else f"`{os.path.join(r['rel_dir'], r['stem'])}`"
-        return (f"| `{os.path.join(a['rel_dir'], a['file'])}` | {loc}{' (other folder)' if m.get('other_folder') else ''} | "
-                f"{m['tier']} ({m['name_score']}) | {m['duration_check']} ({m['end_minus_length_s']}) | {vtxt} |")
-
-    sections = [
-        ("Pairs that need attention (non-exact name, duration mismatch, or not findable by EPG Studio)",
-         [(ana_by_id[aid], m) for aid, m in best.items()
-          if m["tier"] != "exact" or m["duration_check"] != "ok" or not m["epg_studio_finds_it"] or m.get("conflict")
-          or (m.get("voltage_r") is not None and m["voltage_r"] < 0.9)]),
-        ("Annotations with no plausible recording", [(a, None) for a in anas if not a["is_prediction"] and a["id"] not in best]),
-    ]
-    for title, items in sections:
-        L += [f"## {title} ({len(items)})", ""]
-        if items:
-            L += ["| Annotation | Best recording | Match (name score) | Duration check (end − length, s) | Voltage r |",
-                  "|---|---|---|---|---|"]
-            L += [ana_row(a, m) + (f" ⚠ {m['conflict']}" if m and m.get("conflict") else "")
-                  + (f" ⚠ {m['note']}" if m and m.get("note") else "") for a, m in items[:300]]
-            if len(items) > 300:
-                L.append(f"| … {len(items) - 300} more (see annotations.csv / matches.csv) | | | | |")
-        L.append("")
-
-    unpaired = [r for r in recs if r["id"] not in paired_recs]
-    L += [f"## Recordings without an annotation ({len(unpaired)})", "",
-          "Candidates to annotate, or to drop if they were bad recordings (see Issues).", ""]
-    if unpaired:
-        L += ["| Recording | Hours | Duration (h) | Issues |", "|---|---|---|---|"]
-        for r in unpaired[:400]:
-            L.append(f"| `{os.path.join(r['rel_dir'], r['stem'])}` | {len(r['hours'])} | {(r['duration_s'] or 0) / 3600:.2f} | "
-                     f"{'; '.join(r['issues'])[:160]} |")
-    L.append("")
-
-    bad_recs = [r for r in recs if r["issues"]]
-    L += [f"## Recording issues ({len(bad_recs)})", ""]
-    L += [f"- `{os.path.join(r['rel_dir'], r['stem'])}`: {'; '.join(r['issues'])}" for r in bad_recs[:300]]
-    bad_anas = [a for a in anas if a["rule_issues"] or a["parse_error"] or a["unknown_codes"] or a["non_monotonic"]]
-    L += ["", f"## Annotation issues ({len(bad_anas)})", ""]
-    for a in bad_anas[:300]:
-        bits = []
-        if a["parse_error"]:
-            bits.append(a["parse_error"])
-        if a["non_monotonic"]:
-            bits.append(f"{a['non_monotonic']} time(s) out of order")
-        if a["unknown_codes"]:
-            bits.append(f"unknown codes {a['unknown_codes']}")
-        if a["rule_issues"]:
-            bits.append(f"{len(a['rule_issues'])} rule issue(s), e.g. {a['rule_issues'][0]}")
-        L.append(f"- `{os.path.join(a['rel_dir'], a['file'])}`: {'; '.join(bits)}")
-
-    # copies across dataset versions
-    L += ["", "## Copies across folders", ""]
-    multi_root = len(inv["meta"]["roots"]) > 1
-    seen = set()
-    groups = []
-    for r in recs:
-        if r["identical_copies"] and r["id"] not in seen:
-            g = [r["id"]] + r["identical_copies"]
-            seen.update(g)
-            groups.append(g)
-    L.append(f"{len(groups)} recording(s) exist as byte-identical copies in more than one place.")
-    if multi_root:
-        score = []
-        for root in inv["meta"]["roots"]:
-            rr = [r for r in recs if r["root"] == root]
-            score.append((sum(1 for r in rr if r["id"] in paired_recs), len(rr), root))
-        score.sort(reverse=True)
-        L += ["", "Most complete: " + "; ".join(f"`{os.path.basename(root) or root}` {p} paired of {n} recordings"
-                                                 for p, n, root in score)]
-    if multi_root and recs:
-        L += ["", "### Coverage by folder", "",
-              "Each unique recording (by content) and whether each scanned folder has it, and with a paired annotation.", ""]
-        uniq = defaultdict(dict)
-        names = {}
-        for r in recs:
-            uniq[r["content_hash"]][r["root"]] = r
-            names.setdefault(r["content_hash"], r["stem"])
-        roots = inv["meta"]["roots"]
-        L.append("| Recording | " + " | ".join(f"`{os.path.basename(x) or x}`" for x in roots) + " |")
-        L.append("|---|" + "---|" * len(roots))
-        for h, per in sorted(uniq.items(), key=lambda kv: names[kv[0]].lower())[:500]:
-            cells = []
-            for root in roots:
-                r = per.get(root)
-                cells.append("–" if r is None else ("rec + ANA" if r["id"] in paired_recs else "rec only"))
-            L.append(f"| {names[h]} | " + " | ".join(cells) + " |")
-    ana_groups = defaultdict(list)
-    for aid, m in best.items():
-        if not m.get("conflict") and m.get("voltage_r", 1.0) not in (None,) and (m.get("voltage_r") or 1.0) >= 0.5:
-            ana_groups[rec_by_id[m["recording_id"]]["content_hash"]].append(ana_by_id[aid])
-    diverged = {k: v for k, v in ana_groups.items() if len({a["content_hash"] for a in v if a["content_hash"]}) > 1}
-    L += ["", f"### Recordings annotated differently in different copies ({len(diverged)})", "",
-          "The same recording (identical signal files) has annotations with different rows in different places: "
-          "one copy was edited. Newest first; compare them before choosing one for the master set.", ""]
-    for k, v in sorted(diverged.items(), key=lambda kv: kv[1][0]["stem"].lower())[:200]:
-        v = sorted(v, key=lambda a: (a["mtime"], a["rows"]), reverse=True)
-        L.append("- " + "; ".join(f"`{os.path.join(os.path.basename(a['root']), a['rel_dir'], a['file'])}` "
-                                  f"({a['rows']} rows, modified {a['mtime'][:10]})" for a in v))
-
-    other = Counter(f["kind"] for f in inv["other_files"])
-    L += ["", "## Other files", ""] + [f"- {k}: {v}" for k, v in sorted(other.items())]
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(L) + "\n")
+def write_fix_plan(path, inv):
+    """Machine-readable list of suggested actions (nothing is applied)."""
+    rec_by_id = {r["id"]: r for r in inv["recordings"]}
+    rows = []
+    for a in inv["annotations"]:
+        if a["is_prediction"]:
+            continue
+        src = os.path.join(a["rel_dir"], a["file"])
+        if not a["recording"]:
+            rows.append({"action": "find_recording", "path": src, "suggested": "; ".join(a.get("suggestions", [])),
+                         "reason": "no recording found"})
+            continue
+        r = rec_by_id[a["recording"]]
+        if a.get("pair_kind") == "session" or a["stem"] != r["stem"]:
+            rows.append({"action": "rename_annotation", "path": src,
+                         "suggested": os.path.join(a["rel_dir"], r["stem"] + os.path.splitext(a["file"])[1]),
+                         "recording": os.path.join(r["rel_dir"], r["stem"]), "reason": a["pair_reason"]})
+        for w in a["warnings"]:
+            rows.append({"action": "check", "path": src, "recording": os.path.join(r["rel_dir"], r["stem"]), "reason": w})
+    for r in inv["recordings"]:
+        rp = os.path.join(r["rel_dir"], r["stem"])
+        if not r["annotation"]:
+            rows.append({"action": "annotate_or_exclude", "path": rp, "reason": "; ".join(r["flags"]) or "no annotation"})
+        elif r["flags"]:
+            rows.append({"action": "check", "path": rp, "reason": "; ".join(r["flags"])})
+    write_csv(path, rows, ["action", "path", "suggested", "recording", "reason"])
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Read-only inventory of Stylet+ EPG datasets.")
-    ap.add_argument("paths", nargs="+", help="dataset folders to scan (recursively)")
-    ap.add_argument("-o", "--output", help="output folder (default ./epg_inventory_<date>_<time>)")
-    ap.add_argument("--no-hash", action="store_true", help="skip SHA-256 hashing (faster; no duplicate detection)")
-    ap.add_argument("--no-signal-stats", action="store_true", help="skip signal quality checks")
+    ap.add_argument("paths", nargs="+")
+    ap.add_argument("-o", "--output")
+    ap.add_argument("--no-hash", action="store_true", help="skip content hashing (faster; no duplicate detection)")
+    ap.add_argument("--no-signal-stats", action="store_true", help="skip flat/clipped signal checks")
     args = ap.parse_args(argv)
-
     roots = []
     for p in args.paths:
         if not os.path.isdir(p):
@@ -849,30 +976,27 @@ def main(argv=None):
     out = os.path.abspath(args.output or f"epg_inventory_{datetime.now():%Y%m%d_%H%M%S}")
     for r in roots:
         if out == r or out.startswith(r.rstrip(os.sep) + os.sep):
-            ap.error("the output folder must be outside the folders being scanned")
+            ap.error("the output folder must be outside the scanned folders")
     os.makedirs(out, exist_ok=True)
-
     inv = build(roots, do_hash=not args.no_hash, do_stats=not args.no_signal_stats)
-
+    write_summary(os.path.join(out, "summary.md"), inv)
     write_tree(os.path.join(out, "tree.txt"), inv)
+    write_fix_plan(os.path.join(out, "fix_plan.csv"), inv)
     write_csv(os.path.join(out, "recordings.csv"), inv["recordings"],
-              ["id", "root", "rel_dir", "stem", "norm", "format", "n_files", "hours", "missing_hours", "duration_s",
-               "size", "header", "issues", "content_hash", "identical_copies", "stats"])
+              ["id", "dataset", "rel_dir", "stem", "base", "channel", "format", "ascii_export", "hours", "missing_hours", "duration_s",
+               "annotation", "pair_kind", "pair_reason", "flags", "identical_to", "content_hash", "header"])
     write_csv(os.path.join(out, "annotations.csv"), inv["annotations"],
-              ["id", "root", "rel_dir", "file", "stem", "norm", "is_prediction", "encoding", "rows", "codes",
-               "first_time", "last_time", "end_marker", "end_time", "duplicate_times", "non_monotonic",
-               "unknown_codes", "rule_issues", "parse_error", "has_voltages", "mtime", "content_hash", "identical_copies"])
-    write_csv(os.path.join(out, "matches.csv"), inv["matches"],
-              ["annotation_id", "recording_id", "choice", "tier", "name_score", "duration_check",
-               "end_minus_length_s", "voltage_r", "folder_distance", "other_folder", "epg_studio_finds_it", "conflict",
-               "note"])
-    write_csv(os.path.join(out, "files.csv"), inv["files"], ["root", "rel", "name", "ext", "kind", "size", "mtime", "sha256"])
+              ["id", "dataset", "rel_dir", "file", "base", "channel", "is_prediction", "recording", "pair_kind",
+               "pair_reason", "epg_studio_finds", "warnings", "suggestions", "end_minus_length_s", "rows", "codes", "end_marker", "end_time",
+               "rule_issues", "parse_error", "encoding", "mtime", "content_hash"])
+    write_csv(os.path.join(out, "sessions.csv"), inv["sessions"],
+              ["dataset", "rel_dir", "base", "channels", "annotated", "unannotated", "annotation_names", "by_name",
+               "by_session", "typical_hours", "flagged"])
     with open(os.path.join(out, "inventory.json"), "w", encoding="utf-8") as f:
         json.dump(inv, f, indent=1, default=str)
-    write_summary(os.path.join(out, "summary.md"), inv)
-    zip_path = shutil.make_archive(out, "zip", out)
-    print(f"\nReport written to {out}\n  summary.md   ← start here\n  tree.txt, recordings.csv, annotations.csv, matches.csv, files.csv, inventory.json"
-          f"\nZip to share: {zip_path}")
+    zp = shutil.make_archive(out, "zip", out)
+    print(f"\nReport: {out}\n  summary.md  (start here)   fix_plan.csv   sessions.csv   recordings.csv   annotations.csv"
+          f"   tree.txt   inventory.json\nZip to share: {zp}")
 
 
 if __name__ == "__main__":
