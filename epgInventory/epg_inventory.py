@@ -884,6 +884,22 @@ def write_summary(path, inv):
               "files are used and the .A0x copies are listed as `ascii_export` in recordings.csv.", ""]
     other = Counter(f["kind"] for f in inv["other_files"])
     L += ["## Other files", "", ", ".join(f"{k}: {v}" for k, v in sorted(other.items())) or "none", ""]
+
+    # ---------- full list of session pairings
+    by_session = sorted((a for a in manual if a.get("pair_kind") == "session"),
+                        key=lambda a: (a["dataset"], a["rel_dir"], a["file"]))
+    L += [f"## Files paired by session ({len(by_session)})", "",
+          "These .ANA files did not match a recording by name; they were paired by date, name words, folder "
+          "and channel number instead.", ""]
+    if by_session:
+        L += ["| .ANA file | Paired recording |", "|---|---|"]
+        for a in by_session:
+            r = rec_by_id.get(a["recording"])
+            rec = os.path.join(r["rel_dir"], r["stem"]) if r else "?"
+            L.append(f"| `{os.path.join(a['rel_dir'], a['file'])}` | `{rec}` |")
+    else:
+        L.append("none")
+    L.append("")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
 
