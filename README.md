@@ -47,12 +47,33 @@
 
 ## Installation and Execution
 
-Requires Python `>= 3.13` and [uv](https://github.com/astral-sh/uv).
+EPG Studio requires **Python 3.13+** and **[uv](https://docs.astral.sh/uv/)** (a fast Python package manager that automatically creates the project environment for you).
+
+### 1. Install `uv` (and Python)
+
+1. **Install `uv`** (full guide: [docs.astral.sh/uv/getting-started/installation](https://docs.astral.sh/uv/getting-started/installation/)):
+   * **Windows (PowerShell):**
+     ```powershell
+     powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+     ```
+   * **macOS / Linux (Terminal):**
+     ```bash
+     curl -LsSf https://astral.sh/uv/install.sh | sh
+     ```
+   Close and reopen your terminal after installing so the `uv` command is recognized.
+2. **Python 3.13+:** `uv` will download Python 3.13 automatically when you run `uv sync`. If you prefer installing Python manually, download Python 3.13+ from [python.org/downloads](https://www.python.org/downloads/) (on Windows, check **"Add python.exe to PATH"** during setup).
+
+### 2. Download & Launch EPG Studio
+
+Open a terminal inside the `EPGstudio` project folder and run:
 
 ```bash
 uv sync
 uv run epg-studio
 ```
+
+* `uv sync` installs all dependencies into a local `.venv` folder (only needed once, or after updates).
+* `uv run epg-studio` launches the desktop application.
 
 ## Directory Structure & Data Loading
 
