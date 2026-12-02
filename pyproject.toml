@@ -3,6 +3,8 @@ name = "epg-studio"
 version = "0.2.5"
 description = "High-performance EPG annotation suite and AI segmentation pipeline"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Daniel Kunk", email = "daniel.kunk@colostate.edu" }
 ]

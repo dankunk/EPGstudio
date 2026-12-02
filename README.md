@@ -102,6 +102,10 @@ uv run epg-studio
 | **Aphid Feeding Variables** | `Ctrl+Shift+F` (`&Analysis -> Feeding Variables...`) |
 | **Waveform Settings / Shortcuts** | `Ctrl+,` / `F1` |
 
+## License
+
+EPG Studio is open-source software released under the **[MIT License](LICENSE)** (`Copyright (c) 2026 Daniel Kunk`). You are free to use, modify, and distribute this software for academic or commercial purposes provided that the copyright and license notice are preserved. If you use EPG Studio in published research or derivative tools, please credit **Daniel Kunk / EPG Studio** (along with the foundational EPG references below when reporting feeding variables or DiscoEPG baselines).
+
 ## Attribution
 
 * **DiscoEPG (`src/epg_studio/disco.py`, `src/epg_studio/feeding_vars.py`):** Adapted from [HySonLab/ML4Insects](https://github.com/HySonLab/ML4Insects) (`Copyright (c) 2024 HySonLab`, **MIT License**; Dinh et al. 2025, *PLOS ONE* 20(4): e0319484; Quang Dinh et al. 2026, *Smart Agricultural Technology* 13: 101874) with documented bugfixes for `EarlyStopper`, `train_validation_test_split`, `ResNet`, `CNN2D`, and feeding-variable calculations.
