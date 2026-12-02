@@ -18,8 +18,13 @@ epgData/**/*.aq8
 
 
 # Models
-models/
+models/*
+# Commit the v2 model
+!models/261201_010808.segmenter.MasterModelv2.n=215/
+
 
 # epgInventory output
 epgInventory/output/*
 epgInventory/*.zip
+
+

@@ -117,8 +117,11 @@ def waveform_color(code: int) -> str:
     return w.color if w else "#BDBDBD"
 
 
-def class_colors() -> Tuple[str, ...]:
+def get_class_colors() -> Tuple[str, ...]:
     return tuple(waveform_color(c) for c in CLASS_CODES)
+
+
+class_colors = get_class_colors
 
 
 def label_rule(code: int) -> int:
@@ -146,10 +149,6 @@ def name_to_code(name: str) -> int:
         if w.name.lower() == n:
             return w.code
     return {"np": 1, "e1e": 3}.get(n, -1)
-
-
-# Backwards-compatible view used by older code paths.
-CLASS_COLORS: Tuple[str, ...] = class_colors()
 
 
 # Allowed transitions between model classes, derived from the DiscoEPG
@@ -327,6 +326,56 @@ def hour_number(path: str) -> Optional[int]:
     return int(m.group(2)) if m else None
 
 
+def _hour_kind(path: str) -> Optional[str]:
+    m = _HOUR_EXT.match(os.path.splitext(path)[1])
+    return m.group(1).lower() if m else None
+
+
+_SMPL_FRQ_RE = re.compile(r"smpl\.frq\s*=\s*([0-9]+(?:[.,][0-9]+)?)", re.IGNORECASE)
+
+
+def read_recording_fs(paths: Sequence[str] | str) -> float:
+    """Detect sampling rate (Hz) from the first recording file header, falling back to 100.0."""
+    seq = [paths] if isinstance(paths, str) else list(paths)
+    if not seq:
+        return 100.0
+    p0 = seq[0]
+    kind = _hour_kind(p0)
+    if kind == "d":
+        try:
+            with open(p0, "rb") as f:
+                head = b"".join(f.readline() for _ in range(3)).decode("latin-1", errors="ignore")
+            m = _SMPL_FRQ_RE.search(head)
+            if m:
+                fs = float(m.group(1).replace(",", "."))
+                if 0.1 <= fs <= 100000.0:
+                    return fs
+        except (OSError, ValueError):
+            pass
+        return 100.0
+    if kind == "a":
+        try:
+            times: List[float] = []
+            with open(p0, "r", encoding="latin-1", errors="ignore") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    parts = re.split(r"[;\s]+", s)
+                    if parts:
+                        times.append(float(parts[0].replace(",", ".")))
+                        if len(times) >= 2:
+                            break
+            if len(times) == 2:
+                dt = times[1] - times[0]
+                if 1e-4 <= dt <= 1.0:
+                    return round(1.0 / dt, 4)
+        except (OSError, ValueError):
+            pass
+        return 100.0
+    return 100.0
+
+
 def hourly_sequence(path: str) -> Tuple[List[str], int]:
     """Return all hourly files belonging to the same recording as ``path`` (sorted
     by hour) and the index of ``path`` in that list."""
@@ -336,7 +385,7 @@ def hourly_sequence(path: str) -> Tuple[List[str], int]:
     if not m:
         return [path], 0
     kind = m.group(1).lower()
-    pattern = re.compile(r"^" + re.escape(base) + r"\.[" + kind + kind.upper() + r"](\d+)$")
+    pattern = re.compile(r"^" + re.escape(base) + r"\." + kind + r"(\d+)$", re.IGNORECASE)
     found: List[Tuple[int, str]] = []
     try:
         for fname in os.listdir(folder):
@@ -415,6 +464,7 @@ class Recording:
     name: str
     signal_paths: List[str]
     ana_path: Optional[str] = None
+    fs: float = 100.0
     _ana: Optional[AnaFile] = field(default=None, repr=False)
 
     @property
@@ -431,11 +481,13 @@ class Recording:
         return self._ana
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "signals": list(self.signal_paths), "ana": self.ana_path}
+        return {"name": self.name, "signals": list(self.signal_paths), "ana": self.ana_path, "fs": float(self.fs)}
 
     @staticmethod
     def from_dict(d: dict) -> "Recording":
-        return Recording(d["name"], list(d["signals"]), d.get("ana"))
+        signals = list(d["signals"])
+        fs = float(d["fs"]) if d.get("fs") is not None else read_recording_fs(signals)
+        return Recording(d["name"], signals, d.get("ana"), fs=fs)
 
 
 def match_key(base: str) -> str:
@@ -574,25 +626,37 @@ def scan_recordings(folders, recursive: bool = True, require_ana: bool = True) -
     used: set = set()
     for key in sorted(groups):
         paths = groups[key]
-        hourly = sorted((p for p in paths if hour_number(p) is not None), key=lambda p: (hour_number(p), p))
-        chosen = hourly if hourly else sorted(paths)[:1]
+        d_hourly = sorted((p for p in paths if _hour_kind(p) == "d"), key=lambda p: (hour_number(p), p))
+        a_hourly = sorted((p for p in paths if _hour_kind(p) == "a"), key=lambda p: (hour_number(p), p))
+        chosen = d_hourly or a_hourly or sorted(paths)[:1]
         ana = find_ana(chosen[0], cache)
         if ana:
             used.add(os.path.normcase(os.path.abspath(ana)))
         elif require_ana:
             unmatched.append(chosen[0])
             continue
-        recs.append(Recording(name=display[key], signal_paths=chosen, ana_path=ana))
+        recs.append(Recording(name=display[key], signal_paths=chosen, ana_path=ana, fs=read_recording_fs(chosen)))
 
     # disambiguate duplicate names from different folders
     counts: Dict[str, int] = {}
     for r in recs:
         counts[r.name.lower()] = counts.get(r.name.lower(), 0) + 1
-    roots = [os.path.abspath(f) for f in folders if f and os.path.isdir(f)]
+    roots = [(os.path.abspath(f), os.path.normcase(os.path.abspath(f))) for f in folders if f and os.path.isdir(f)]
     for r in recs:
         if counts[r.name.lower()] > 1:
             d = os.path.abspath(os.path.dirname(r.signal_paths[0]))
-            rel = next((os.path.relpath(d, rt) for rt in roots if d.startswith(rt)), os.path.basename(d))
+            d_norm = os.path.normcase(d)
+            rel = None
+            for rt_raw, rt_norm in roots:
+                try:
+                    if os.path.commonpath([d_norm, rt_norm]) == rt_norm:
+                        rel = os.path.relpath(d, rt_raw)
+                        break
+                except ValueError:
+                    continue
+            if rel is None:
+                rel = os.path.basename(d)
+            rel = rel.replace("\\", "/")
             r.name = f"{rel}/{r.name}" if rel not in (".", "") else r.name
 
     for d in dirs:                      # also report .ANA files sitting in folders without signals
@@ -613,7 +677,7 @@ def discover_recordings(folders, require_ana: bool = True, recursive: bool = Fal
 # Dense label conversions
 # ---------------------------------------------------------------------------
 
-def points_to_dense(points: Sequence[AnnotationPoint], n_samples: int, fs: int = 100,
+def points_to_dense(points: Sequence[AnnotationPoint], n_samples: int, fs: float = 100.0,
                     t0: float = 0.0) -> np.ndarray:
     """Per-sample class labels (DiscoEPG order) using the waveform registry's
     training labels. Rows marked "continue" (pd subphases by default) are dropped
@@ -645,7 +709,7 @@ def runs(dense: np.ndarray) -> List[Tuple[int, int, int]]:
     return [(int(dense[s]), int(s), int(e)) for s, e in zip(starts, ends)]
 
 
-def dense_to_points(dense: np.ndarray, voltage: Optional[np.ndarray] = None, fs: int = 100,
+def dense_to_points(dense: np.ndarray, voltage: Optional[np.ndarray] = None, fs: float = 100.0,
                     t0: float = 0.0, end_code: int = 12) -> List[AnnotationPoint]:
     """Convert per-sample class labels back to .ANA transition rows."""
     pts: List[AnnotationPoint] = []

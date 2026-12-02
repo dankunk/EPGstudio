@@ -34,6 +34,7 @@ class DecoderStats:
     mean_dur_sec: List[float]
     class_prior: List[float]
     class_present: List[bool] = field(default_factory=list)
+    train_prior: List[float] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -48,18 +49,25 @@ def estimate_stats(frame_labels: Sequence[np.ndarray], frame_sec: float,
     K = NUM_CLASSES
     trans = np.zeros((K, K))
     start = np.zeros(K)
-    durs: Dict[int, List[float]] = {k: [] for k in range(K)}
+    uncensored_durs: Dict[int, List[float]] = {k: [] for k in range(K)}
+    all_durs: Dict[int, List[float]] = {k: [] for k in range(K)}
     counts = np.zeros(K)
     for lab in frame_labels:
-        valid = lab[lab >= 0]
-        counts += np.bincount(valid, minlength=K)[:K]
+        lab = np.asarray(lab)
+        valid = np.asarray(lab[lab >= 0], dtype=np.int64)
+        if len(valid):
+            counts += np.bincount(valid, minlength=K)[:K]
         seq = [r for r in runs(lab) if r[0] >= 0]
         if not seq:
             continue
         start[seq[0][0]] += 1
+        L = len(lab)
         for i, (k, s, e) in enumerate(seq):
-            # bouts touching an unlabeled gap or the edge are censored; still informative for min
-            durs[k].append((e - s) * frame_sec)
+            dur = (e - s) * frame_sec
+            all_durs[k].append(dur)
+            # Exclude start/end/gap-censored bouts when estimating bout duration statistics
+            if s > 0 and lab[s - 1] >= 0 and e < L and lab[e] >= 0:
+                uncensored_durs[k].append(dur)
             if i + 1 < len(seq):
                 nk, ns, _ = seq[i + 1]
                 if ns == e and nk != k:
@@ -68,11 +76,16 @@ def estimate_stats(frame_labels: Sequence[np.ndarray], frame_sec: float,
     default_mean = {0: 120.0, 1: 60.0, 2: 90.0, 3: 900.0, 4: 300.0, 5: 300.0, 6: 6.0}
     min_dur, mean_dur = [], []
     for k in range(K):
-        if len(durs[k]) >= 3:
-            min_dur.append(float(np.percentile(durs[k], min_dur_percentile)))
-            mean_dur.append(float(np.mean(durs[k])))
+        durs_min = uncensored_durs[k] if len(uncensored_durs[k]) >= 3 else all_durs[k]
+        if len(durs_min) >= 3:
+            min_dur.append(float(np.percentile(durs_min, min_dur_percentile)))
         else:
-            min_dur.append(default_min[k]); mean_dur.append(default_mean[k])
+            min_dur.append(default_min[k])
+        durs_mean = all_durs[k]
+        if len(durs_mean) >= 3:
+            mean_dur.append(float(np.mean(durs_mean)))
+        else:
+            mean_dur.append(default_mean[k])
     prior = (counts + 1.0) / (counts.sum() + K)
     present = (counts > 0).tolist()
     return DecoderStats(frame_sec, trans.tolist(), start.tolist(), min_dur, mean_dur, prior.tolist(), present)
@@ -216,7 +229,8 @@ def viterbi(log_post: np.ndarray, stats: DecoderStats, cfg: Optional[DecoderConf
     if not cfg.enabled:
         return np.argmax(log_post, axis=1).astype(np.int64)
 
-    prior = np.maximum(np.asarray(stats.class_prior, dtype=np.float64), 0.005)
+    raw_prior = stats.train_prior if (stats.train_prior and len(stats.train_prior) == K) else stats.class_prior
+    prior = np.maximum(np.asarray(raw_prior, dtype=np.float64), 0.005)
     prior = prior / prior.sum()
     emis = log_post.astype(np.float64) - cfg.prior_weight * np.log(prior)[None, :]
     present = np.asarray(stats.class_present if stats.class_present else [True] * K, dtype=bool)

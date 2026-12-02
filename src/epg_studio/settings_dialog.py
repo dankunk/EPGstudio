@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from typing import Dict, Iterable, List, Optional
 
-from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QKeySequence
 from PyQt6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QHeaderView, QKeySequenceEdit,

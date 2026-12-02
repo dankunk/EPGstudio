@@ -34,6 +34,12 @@ class TaskWorker(QThread):
     def stopped(self) -> bool:
         return self._stop
 
+    def cancel_and_wait(self, timeout_ms: int = 15000) -> bool:
+        self.stop()
+        if self.isRunning():
+            return self.wait(timeout_ms)
+        return True
+
     def report(self, msg: str, frac: float):
         self.progress.emit(msg, float(frac))
 
@@ -47,6 +53,9 @@ class TaskWorker(QThread):
         self.batch_done.emit(float(x), float(loss))
 
     def run(self):
+        if self._stop and not self.keep_result_on_stop:
+            self.cancelled.emit()
+            return
         try:
             result = self.fn(self)
             if self._stop and not self.keep_result_on_stop:

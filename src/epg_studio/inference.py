@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, replace
-from typing import Callable, List, Optional
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass, replace
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 import torch
 
 from . import disco
 from .decoding import DecoderConfig, frames_to_dense, viterbi
-from .epg_io import AnnotationPoint, CLASS_NAMES, dense_to_points
+from .epg_io import AnnotationPoint, dense_to_points
 from .segmenter import FRAME_HOP, predict_log_posteriors
 from .training import load_segmenter_checkpoint
 
@@ -41,9 +43,9 @@ class Predictor:
         raise NotImplementedError
 
     def predict_points(self, voltage: np.ndarray, t0: float = 0.0, progress: Progress = None,
-                       should_stop: StopFn = None) -> List[AnnotationPoint]:
+                       should_stop: StopFn = None, fs: float = 100.0) -> List[AnnotationPoint]:
         dense = self.predict_dense(voltage, progress, should_stop)
-        return dense_to_points(dense, voltage, fs=100, t0=t0)
+        return dense_to_points(dense, voltage, fs=fs, t0=t0)
 
     def label(self) -> str:
         return os.path.basename(os.path.dirname(self.path)) or os.path.basename(self.path)
@@ -61,16 +63,24 @@ class SegmenterPredictor(Predictor):
         return replace(self.decoder, **{k: v for k, v in overrides.items() if v is not None})
 
     def predict_dense(self, voltage, progress=None, should_stop=None, decoder: Optional[DecoderConfig] = None):
+        n_samples = len(voltage)
+        if n_samples == 0:
+            if progress:
+                progress(1.0)
+            return np.zeros(0, dtype=np.int64)
         def p(frac):
             if progress:
                 progress(0.85 * frac)
-        lp = predict_log_posteriors(self.model, voltage, self.device, progress=p, should_stop=should_stop)
+        v_in = np.asarray(voltage, dtype=np.float32)
+        if n_samples < FRAME_HOP:
+            v_in = np.pad(v_in, (0, FRAME_HOP - n_samples), mode="edge")
+        lp = predict_log_posteriors(self.model, v_in, self.device, progress=p, should_stop=should_stop)
         if should_stop and should_stop():
             raise InterruptedError("Inference cancelled")
         path = viterbi(lp, self.stats, decoder or self.decoder)
         if progress:
             progress(1.0)
-        return frames_to_dense(path, FRAME_HOP, len(voltage))
+        return frames_to_dense(path, FRAME_HOP, n_samples)
 
 
 class DiscoPredictor(Predictor):
@@ -93,6 +103,39 @@ def load_predictor(path: str, device: Optional[str] = None) -> Predictor:
     if payload_kind == "segmenter":
         return SegmenterPredictor(path, device)
     return DiscoPredictor(path, device)
+
+
+class PredictorCache:
+    """Thread-safe LRU cache for loaded ``Predictor`` instances."""
+
+    def __init__(self, max_entries: int = 1):
+        self._lock = threading.RLock()
+        self._max_entries = max(1, int(max_entries))
+        self._entries: OrderedDict[Tuple[str, Optional[str]], Predictor] = OrderedDict()
+
+    @staticmethod
+    def normalize_key(path: str, device: Optional[str] = None) -> Tuple[str, Optional[str]]:
+        return (os.path.normcase(os.path.abspath(path)), device)
+
+    def get(self, path: str, device: Optional[str] = None) -> Predictor:
+        key = self.normalize_key(path, device)
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return self._entries[key]
+            pred = load_predictor(path) if device is None else load_predictor(path, device)
+            self._entries[key] = pred
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+            return pred
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
 
 
 def peek_kind(path: str) -> str:

@@ -1,7 +1,8 @@
 """Plot layers and Qt models used by the main window and evaluation dialog."""
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+import math
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pyqtgraph as pg
@@ -59,23 +60,58 @@ class SegmentBand(_ViewLayer):
         self.starts = np.zeros(0)
         self.ends = np.zeros(0)
         self.colors: List[QColor] = []
+        self._seg_for_start: Dict[int, int] = {}
+        self._seg_for_end: Dict[int, int] = {}
         self.setZValue(-20)
 
     def set_points(self, points: Sequence[AnnotationPoint], t_end: float):
-        pts = sorted(points, key=lambda p: p.time_sec)
+        indexed = sorted(enumerate(points), key=lambda pair: pair[1].time_sec)
         starts, ends, cols = [], [], []
-        for i, p in enumerate(pts):
+        seg_for_start: Dict[int, int] = {}
+        seg_for_end: Dict[int, int] = {}
+        for i, (orig_idx, p) in enumerate(indexed):
             if p.code in END_CODES:      # end markers close a stretch; a later row may start another
                 continue
-            e = pts[i + 1].time_sec if i + 1 < len(pts) else t_end
+            if i + 1 < len(indexed):
+                next_idx, next_p = indexed[i + 1]
+                e = next_p.time_sec
+            else:
+                next_idx = -1
+                e = t_end
             if e > p.time_sec:
-                starts.append(p.time_sec); ends.append(e)
-                c = QColor(waveform_color(p.code)); c.setAlpha(self.alpha); cols.append(c)
+                seg_idx = len(starts)
+                starts.append(p.time_sec)
+                ends.append(e)
+                c = QColor(waveform_color(p.code))
+                c.setAlpha(self.alpha)
+                cols.append(c)
+                seg_for_start[orig_idx] = seg_idx
+                if next_idx >= 0:
+                    seg_for_end[next_idx] = seg_idx
         self.set_segments(np.array(starts), np.array(ends), cols)
+        self._seg_for_start = seg_for_start
+        self._seg_for_end = seg_for_end
 
     def set_segments(self, starts: np.ndarray, ends: np.ndarray, colors: List[QColor]):
         self.starts, self.ends, self.colors = np.asarray(starts, float), np.asarray(ends, float), colors
+        self._seg_for_start = {}
+        self._seg_for_end = {}
         self.update()
+
+    def update_point_time(self, point_idx: int, new_t: float) -> bool:
+        """Update the segment boundaries adjacent to ``point_idx`` in place."""
+        changed = False
+        s_i = self._seg_for_start.get(point_idx)
+        if s_i is not None and 0 <= s_i < len(self.starts):
+            self.starts[s_i] = float(new_t)
+            changed = True
+        e_i = self._seg_for_end.get(point_idx)
+        if e_i is not None and 0 <= e_i < len(self.ends):
+            self.ends[e_i] = float(new_t)
+            changed = True
+        if changed:
+            self.update()
+        return changed
 
     def set_y_frac(self, y_frac):
         self.y_frac = y_frac
@@ -121,6 +157,8 @@ class MarkerLayer(_ViewLayer):
         self.hover = -1
         self._drag = -1
         self._bounds = (-np.inf, np.inf)
+        self._min_t: float = -np.inf
+        self._max_t: float = np.inf
         self.font = QFont()
         self.font.setPointSizeF(8.0)
         self.font.setBold(True)
@@ -128,9 +166,22 @@ class MarkerLayer(_ViewLayer):
         if editable:
             self.setAcceptHoverEvents(True)
 
-    def set_points(self, points: Sequence[AnnotationPoint]):
+    def set_bounds(self, min_t: float = -np.inf, max_t: float = np.inf):
+        self._min_t = float(min_t)
+        self._max_t = float(max_t)
+
+    def set_points(
+        self,
+        points: Sequence[AnnotationPoint],
+        min_t: Optional[float] = None,
+        max_t: Optional[float] = None,
+    ):
         self.times = np.array([p.time_sec for p in points], dtype=float)
         self.codes = [int(p.code) for p in points]
+        if min_t is not None:
+            self._min_t = float(min_t)
+        if max_t is not None:
+            self._max_t = float(max_t)
         if self.selected >= len(self.codes):
             self.selected = -1
         self.hover = -1
@@ -139,11 +190,6 @@ class MarkerLayer(_ViewLayer):
     def set_selected(self, idx: int):
         self.selected = idx
         self.update()
-
-    def set_time(self, idx: int, t: float):
-        if 0 <= idx < len(self.times):
-            self.times[idx] = t
-            self.update()
 
     def _nearest(self, x: float) -> int:
         if len(self.times) == 0:
@@ -179,7 +225,8 @@ class MarkerLayer(_ViewLayer):
             x = tr.map(QPointF(self.times[i], 0.0)).x()
             col = QColor(waveform_color(code))
             emph = i == self.selected or i == self.hover or i == self._drag
-            pen = QPen(QColor("#ffffff") if emph else col, 2.0 if (emph or self.editable) else 1.0)
+            emph_col = QColor(theme.MARKER_EMPH)
+            pen = QPen(emph_col if emph else col, 2.0 if (emph or self.editable) else 1.0)
             if not self.editable:
                 pen.setStyle(Qt.PenStyle.DashLine)
             p.setPen(pen)
@@ -193,7 +240,7 @@ class MarkerLayer(_ViewLayer):
                 fill = QColor(col)
                 if not self.editable:
                     fill.setAlpha(190)
-                p.setPen(QPen(QColor("#ffffff") if emph else QColor(0, 0, 0, 160), 1))
+                p.setPen(QPen(emph_col if emph else QColor(0, 0, 0, 160), 1))
                 p.setBrush(QBrush(fill))
                 p.drawRoundedRect(rect, 3, 3)
                 p.setPen(QColor("#101010"))
@@ -249,8 +296,12 @@ class MarkerLayer(_ViewLayer):
                 return
             self._drag = j
             self.selected = j
-            lo = self.times[j - 1] + 0.01 if j > 0 else -np.inf
-            hi = self.times[j + 1] - 0.01 if j + 1 < len(self.times) else np.inf
+            lo = max(self.times[j - 1] + 0.01 if j > 0 else -np.inf, self._min_t)
+            hi = min(self.times[j + 1] - 0.01 if j + 1 < len(self.times) else np.inf, self._max_t)
+            if lo > hi:
+                cur = float(self.times[j])
+                lo = cur
+                hi = cur
             self._bounds = (lo, hi)
             self.markerSelected.emit(j)
             self.dragStarted.emit(j)
@@ -258,8 +309,15 @@ class MarkerLayer(_ViewLayer):
             ev.ignore()
             return
         ev.accept()
-        t = float(np.clip(ev.pos().x(), *self._bounds))
+        lo, hi = self._bounds
+        t = float(np.clip(ev.pos().x(), lo, hi))
         t = round(t, 2)
+        if t < lo and math.isfinite(lo):
+            t = math.ceil(lo * 100.0 - 1e-9) / 100.0
+        if t > hi and math.isfinite(hi):
+            t = math.floor(hi * 100.0 + 1e-9) / 100.0
+        if t < lo or t > hi:
+            t = float(np.clip(ev.pos().x(), lo, hi))
         self.times[self._drag] = t
         self.update()
         idx = self._drag
@@ -589,8 +647,10 @@ class TrainingMonitor(QWidget):
         self.plot.setLabel("bottom", "Epoch")
         self.plot.setLabel("left", "Loss (log scale)")
         self.plot.setMinimumHeight(220)
-        self.plot.getPlotItem().showGrid(x=True, y=True, alpha=0.15)
-        self.plot.addLegend(offset=(-8, 8), labelTextColor=theme.MUTED, brush=pg.mkBrush(16, 20, 26, 200))
+        self.plot.getPlotItem().showGrid(x=True, y=True, alpha=theme.GRID_ALPHA)
+        self.legend = self.plot.addLegend(
+            offset=(-8, 8), labelTextColor=theme.MUTED, brush=pg.mkBrush(*theme.LEGEND_BG)
+        )
         self.batch_curve = self.plot.plot(pen=pg.mkPen(QColor(79, 163, 224, 110), width=1), name="train (batches)")
         self.train_curve = self.plot.plot(pen=pg.mkPen(theme.ACCENT, width=2), symbol="o", symbolSize=6,
                                           symbolBrush=theme.ACCENT, symbolPen=None, name="train")
@@ -603,6 +663,15 @@ class TrainingMonitor(QWidget):
         self.plot.installEventFilter(self._filter)
         lay.addWidget(self.plot)
         self.reset()
+
+    def apply_theme(self):
+        theme.style_plot(self.plot)
+        self.plot.getPlotItem().showGrid(x=True, y=True, alpha=theme.GRID_ALPHA)
+        if self.legend is not None:
+            self.legend.setBrush(pg.mkBrush(*theme.LEGEND_BG))
+            self.legend.setLabelTextColor(theme.MUTED)
+        self.train_curve.setPen(pg.mkPen(theme.ACCENT, width=2))
+        self.train_curve.setSymbolBrush(theme.ACCENT)
 
     def reset(self, total_epochs: int = 0, title: str = ""):
         self.total = total_epochs

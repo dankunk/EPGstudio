@@ -19,6 +19,19 @@ Deliberate deviations, each fixing a crash or an indexing bug in the reference:
   5. MLP models train without the unsqueeze NameError the reference raised.
   6. The overlap rate is computed over the overlapping length when the .ANA does not
      cover exactly the recording (the reference raised a shape error).
+  7. EarlyStopper checks strict improvement (validation_loss < min_validation_loss - min_delta)
+     rather than abs(validation_loss - min_validation_loss) > min_delta.
+  8. train_validation_test_split uses r_val / (r_train + r_val) rather than r_val / r_train,
+     validates split ratios, and ensures int64 index dtypes on empty fallback splits.
+  9. ResNet computes block2/block3 layer-norm widths dynamically instead of hardcoding 252/126
+     and guards non-positive pooled feature sizes.
+ 10. CNN2D computes conv2 output width using self.conv2 (not self.conv1) and guards
+     non-positive pooled feature sizes; minmax_scale/scoring guard empty arrays and to_ana
+     accepts an explicit sampling rate fs.
+
+Attribution & License:
+  Adapted from DiscoEPG (https://github.com/HySonLab/ML4Insects),
+  Copyright (c) 2024 HySonLab, licensed under the MIT License.
 """
 from __future__ import annotations
 
@@ -26,7 +39,7 @@ import sys
 import time
 import types
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -34,7 +47,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .epg_io import AnnotationPoint, Recording, END_CODES
+from .epg_io import AnnotationPoint, Recording
 
 # ============================= Label map (datahelper.py) =============================
 waveform_labels = ["NP", "C", "E1", "E2", "F", "G", "pd"]
@@ -80,15 +93,15 @@ def ana_table(points: Sequence[AnnotationPoint]) -> Tuple[np.ndarray, np.ndarray
     return np.asarray(labels, dtype=np.int64), np.asarray(times, dtype=np.float64)
 
 
-def _ana_sample_times(times: np.ndarray) -> np.ndarray:
-    # ana['time'].apply(lambda x: int(x*100)) : truncation toward zero
-    return np.array([int(t * 100) for t in times], dtype=np.int64)
+def _ana_sample_times(times: np.ndarray, fs: float = 100.0) -> np.ndarray:
+    # ana['time'].apply(lambda x: int(x*fs)) : truncation toward zero
+    return np.array([int(t * fs) for t in times], dtype=np.int64)
 
 
-def dense_labels_from_ana(labels: np.ndarray, times: np.ndarray) -> np.ndarray:
+def dense_labels_from_ana(labels: np.ndarray, times: np.ndarray, fs: float = 100.0) -> np.ndarray:
     """Test-mode dense labels: label_i repeated (t_{i+1} - t_i) samples, mapped to
     encoded ids. Unmapped codes become -1 (they count as mismatches, as NaN did)."""
-    t = _ana_sample_times(times)
+    t = _ana_sample_times(times, fs=fs)
     parts = [np.full(max(0, int(t[i + 1] - t[i])), LABEL_TO_ID.get(int(labels[i]), -1), dtype=np.int64)
              for i in range(len(labels) - 1)]
     return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
@@ -110,10 +123,14 @@ def quantile_filter(wave_array: np.ndarray, k: float = 1.5, frame_length: int = 
 def minmax_scale(x: np.ndarray) -> np.ndarray:
     """sklearn MinMaxScaler().fit_transform(x.reshape(-1, 1)).squeeze(1)."""
     x = np.asarray(x)
+    if x.size == 0:
+        return x.astype(np.float32, copy=False)
     dmin, dmax = np.nanmin(x), np.nanmax(x)
     rng = dmax - dmin
-    if rng == 0:
+    if not np.isfinite(rng) or rng == 0:
         rng = 1.0
+    if not np.isfinite(dmin):
+        dmin = 0.0
     scale = 1.0 / rng
     return (x * scale + (0.0 - dmin * scale)).astype(x.dtype, copy=False)
 
@@ -172,9 +189,9 @@ def preprocess(recording: np.ndarray, outlier_filter: bool, scale: bool) -> np.n
 def generate_windows_train(recording: np.ndarray, labels: np.ndarray, times: np.ndarray,
                            window_size: int, hop_length: int, method: str = "raw",
                            outlier_filter: bool = False, scale: bool = True,
-                           enrich: bool = True) -> Tuple[np.ndarray, np.ndarray]:
+                           enrich: bool = True, fs: float = 100.0) -> Tuple[np.ndarray, np.ndarray]:
     rec = preprocess(recording, outlier_filter, scale)
-    t = _ana_sample_times(times)
+    t = _ana_sample_times(times, fs=fs)
     d, l = [], []
     for i in range(len(labels) - 1):
         start, end = int(t[i]), int(t[i + 1])
@@ -255,12 +272,18 @@ class CNN1D(nn.Module):
         self.__version__ = "baseline"
         self.conv1 = nn.Conv1d(in_channels, out_channels=out_channels, kernel_size=kernel_size, dilation=3, stride=2)
         layer1_shape = compute_size(input_size, self.conv1)
+        if layer1_shape <= 0:
+            raise ValueError(f"CNN1D input_size={input_size} is too small after conv1 (out_size={layer1_shape})")
         self.norm1 = nn.BatchNorm1d(out_channels)
         self.conv2 = nn.Conv1d(out_channels, 2 * out_channels, kernel_size=kernel_size, dilation=3, stride=2)
         layer2_shape = compute_size(layer1_shape, self.conv2)
+        if layer2_shape <= 0:
+            raise ValueError(f"CNN1D input_size={input_size} is too small after conv2 (out_size={layer2_shape})")
         self.norm2 = nn.BatchNorm1d(2 * out_channels)
         self.conv3 = nn.Conv1d(2 * out_channels, out_channels, kernel_size=kernel_size, dilation=3, stride=2)
         layer3_shape = compute_size(layer2_shape, self.conv3)
+        if layer3_shape <= 0 or layer3_shape // 3 <= 0:
+            raise ValueError(f"CNN1D input_size={input_size} is too small after conv3+pool (out_size={layer3_shape // 3})")
         self.norm3 = nn.BatchNorm1d(out_channels)
         self.pool = nn.AvgPool1d(kernel_size=3)
         self.actv = nn.ReLU()
@@ -280,6 +303,8 @@ class CNN1D(nn.Module):
 
 class ResNetBlock(nn.Module):
     def __init__(self, input_size, in_channels, filter, kernel):
+        if input_size <= 0:
+            raise ValueError(f"ResNetBlock input_size must be positive, got {input_size}")
         super().__init__()
         self.__type__ = "cnn"
         self.conv1 = nn.Conv1d(in_channels, filter, kernel_size=kernel, padding=kernel // 2)
@@ -302,24 +327,32 @@ class ResNetBlock(nn.Module):
 
 
 class ResNet(nn.Module):
-    def __init__(self, input_size, n_class=7):
+    def __init__(self, input_size, n_class=7, in_channels: int = 1):
         torch.manual_seed(28)
         super().__init__()
         self.__type__ = "cnn"
         self.__arch__ = "ResNet"
         self.__version__ = "baseline"
-        self.conv = nn.Conv1d(1, 64, 15)
+        self.conv = nn.Conv1d(in_channels, 64, 15)
         self.pool0 = nn.MaxPool1d(kernel_size=2)
         out_size = compute_size(input_size, self.conv) // 2
+        if out_size <= 0:
+            raise ValueError(f"ResNet input_size={input_size} is too small after conv+pool0 (out_size={out_size})")
         self.block1 = ResNetBlock(out_size, 64, 64, 5)
         self.pool1 = nn.MaxPool1d(kernel_size=2)
         out_size = out_size // 2
-        self.block2 = ResNetBlock(252, 64, 128, 5)
+        if out_size <= 0:
+            raise ValueError(f"ResNet input_size={input_size} is too small after pool1 (out_size={out_size})")
+        self.block2 = ResNetBlock(out_size, 64, 128, 5)
         self.pool2 = nn.MaxPool1d(kernel_size=2)
         out_size = out_size // 2
-        self.block3 = ResNetBlock(126, 128, 128, 5)
+        if out_size <= 0:
+            raise ValueError(f"ResNet input_size={input_size} is too small after pool2 (out_size={out_size})")
+        self.block3 = ResNetBlock(out_size, 128, 128, 5)
         self.final_pool = nn.MaxPool1d(kernel_size=2)
         out_size = out_size // 2
+        if out_size <= 0:
+            raise ValueError(f"ResNet input_size={input_size} is too small after final_pool (out_size={out_size})")
         self.fc = nn.Linear(128 * out_size, n_class)
         self.dropout = nn.Dropout(0.3)
         self.init_weights = True
@@ -346,21 +379,33 @@ class ResNet(nn.Module):
 
 
 class CNN2D(nn.Module):
-    def __init__(self, input_size, n_class=7):
+    def __init__(self, input_size: int | Tuple[int, int], n_class=7, in_channels: int = 1):
         torch.manual_seed(28)
         super().__init__()
         self.__type__ = "cnn"
         self.__arch__ = "cnn2d"
         self.__version__ = "baseline"
-        self.conv1 = nn.Conv2d(1, 16, kernel_size=3, stride=1)
-        out_size = compute_size(input_size, self.conv1) // 2
+        if isinstance(input_size, (tuple, list)):
+            if len(input_size) != 2:
+                raise ValueError(f"CNN2D input_size tuple must have length 2, got {input_size!r}")
+            h_in, w_in = int(input_size[0]), int(input_size[1])
+        else:
+            h_in = w_in = int(input_size)
+        self.conv1 = nn.Conv2d(in_channels, 16, kernel_size=3, stride=1)
+        out_h = compute_size(h_in, self.conv1) // 2
+        out_w = compute_size(w_in, self.conv1) // 2
+        if out_h <= 0 or out_w <= 0:
+            raise ValueError(f"CNN2D input_size={input_size} is too small after conv1+pool (out=({out_h}, {out_w}))")
         self.conv2 = nn.Conv2d(16, 16, kernel_size=3, stride=1)
-        out_size = compute_size(out_size, self.conv1) // 2
+        out_h = compute_size(out_h, self.conv2) // 2
+        out_w = compute_size(out_w, self.conv2) // 2
+        if out_h <= 0 or out_w <= 0:
+            raise ValueError(f"CNN2D input_size={input_size} is too small after conv2+pool (out=({out_h}, {out_w}))")
         self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
         self.relu = nn.ReLU()
         self.dropout1 = nn.Dropout(0.3)
         self.dropout2 = nn.Dropout(0.3)
-        self.fc1 = nn.Linear(16 * out_size * out_size, 256)
+        self.fc1 = nn.Linear(16 * out_h * out_w, 256)
         self.fc2 = nn.Linear(256, n_class)
         self.init_weights = False
 
@@ -372,12 +417,15 @@ class CNN2D(nn.Module):
         return F.log_softmax(self.fc2(x), -1)
 
 
-def get_model(arch: str, method: str) -> nn.Module:
+def get_model(arch: str, method: str, window_size: int = 1024) -> nn.Module:
     if arch not in VALID_COMBOS or method not in VALID_COMBOS[arch]:
         raise ValueError(f"DiscoEPG does not support arch '{arch}' with features '{method}'")
     if arch == "cnn2d":
-        return CNN2D(input_size=65)
-    input_size = {"raw": 1024, "fft": 513}[method]
+        if window_size < 128:
+            raise ValueError(f"CNN2D spectrogram requires window_size >= 128, got {window_size}")
+        n_frames = 1 + (window_size - 128) // 14
+        return CNN2D(input_size=65 if n_frames == 65 else (65, n_frames))
+    input_size = window_size if method == "raw" else (window_size // 2 + 1)
     return {"mlp": MLP, "cnn1d": CNN1D, "resnet": ResNet}[arch](input_size=input_size)
 
 
@@ -470,7 +518,7 @@ def load_disco_checkpoint(path: str, device: str = "cpu") -> Tuple[nn.Module, Di
         obj.eval()
         return obj.to(device), cfg, {"kind": "disco", "source": "DiscoEPG pickle"}
     cfg = DiscoConfig(**{k: v for k, v in obj.get("config", {}).items() if k in DiscoConfig.__dataclass_fields__})
-    model = get_model(cfg.arch, cfg.method)
+    model = get_model(cfg.arch, cfg.method, window_size=cfg.window_size)
     model.load_state_dict(obj["model_state_dict"])
     model.eval()
     return model.to(device), cfg, obj
@@ -486,8 +534,8 @@ class EarlyStopper:
         self.min_validation_loss = float("inf")
 
     def early_stop(self, validation_loss):
-        if np.abs(validation_loss - self.min_validation_loss) > self.min_delta:
-            self.min_validation_loss = validation_loss
+        if validation_loss < self.min_validation_loss - self.min_delta:
+            self.min_validation_loss = float(validation_loss)
             self.counter = 0
         else:
             self.counter += 1
@@ -497,6 +545,10 @@ class EarlyStopper:
 
 
 def _stratified_split(n_labels: np.ndarray, test_size: float, random_state: int):
+    if test_size <= 0.0:
+        return np.arange(len(n_labels), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    if test_size >= 1.0:
+        return np.zeros(0, dtype=np.int64), np.arange(len(n_labels), dtype=np.int64)
     try:
         from sklearn.model_selection import train_test_split
         idx = np.arange(len(n_labels))
@@ -509,19 +561,30 @@ def _stratified_split(n_labels: np.ndarray, test_size: float, random_state: int)
             ids = rng.permutation(np.flatnonzero(n_labels == c))
             k = int(round(len(ids) * test_size))
             te.extend(ids[:k]); tr.extend(ids[k:])
-        return np.array(rng.permutation(tr)), np.array(rng.permutation(te))
+        return np.array(rng.permutation(tr), dtype=np.int64), np.array(rng.permutation(te), dtype=np.int64)
 
 
 def train_validation_test_split(labels: np.ndarray, r=(0.7, 0.2, 0.1), random_state=28):
-    r_train, r_val, r_test = r
-    idx_rest, idx_test = _stratified_split(labels, r_test, random_state)
-    sub_tr, sub_val = _stratified_split(labels[idx_rest], r_val / r_train, random_state)
+    if len(r) != 3:
+        raise ValueError(f"split ratios must have 3 elements, got {r!r}")
+    r_train, r_val, r_test = (float(x) for x in r)
+    if r_train <= 0 or r_val < 0 or r_test < 0:
+        raise ValueError(f"invalid split ratios {r!r}: train must be > 0 and val/test >= 0")
+    total = r_train + r_val + r_test
+    if total <= 0:
+        raise ValueError(f"split ratios sum must be > 0, got {r!r}")
+    test_frac = r_test / total
+    val_frac = r_val / (r_train + r_val)
+    idx_rest, idx_test = _stratified_split(labels, test_frac, random_state)
+    sub_tr, sub_val = _stratified_split(labels[idx_rest], val_frac, random_state)
     return idx_rest[sub_tr], idx_rest[sub_val], idx_test
 
 
 def scoring(true_label: np.ndarray, pred_label: np.ndarray) -> dict:
     """accuracy / macro F1 / precision / recall (sklearn semantics, zero_division=0)."""
     y, p = np.asarray(true_label), np.asarray(pred_label)
+    if len(y) == 0:
+        return {"accuracy": 0.0, "f1": 0.0, "precision": 0.0, "recall": 0.0}
     labels = np.unique(np.concatenate([y, p]))
     prec, rec, f1 = [], [], []
     for c in labels:
@@ -547,7 +610,8 @@ def build_window_dataset(recordings: Sequence[Recording], cfg: DiscoConfig,
         if len(labels) < 2:
             continue
         x, y = generate_windows_train(rec.load_signal(), labels, times, cfg.window_size, cfg.hop_length,
-                                      cfg.method, cfg.outlier_filter, cfg.scale, cfg.enrich)
+                                      cfg.method, cfg.outlier_filter, cfg.scale, cfg.enrich,
+                                      fs=float(getattr(rec, "fs", 100.0) or 100.0))
         if len(y):
             d.append(x); l.append(y)
         if progress:
@@ -569,7 +633,7 @@ def train_disco(recordings: Sequence[Recording], cfg: DiscoConfig, progress: Opt
     data, labels = build_window_dataset(recordings, cfg, progress)
     tr, va, te = train_validation_test_split(labels, cfg.split, cfg.random_state)
 
-    model = get_model(cfg.arch, cfg.method).to(device)
+    model = get_model(cfg.arch, cfg.method, window_size=cfg.window_size).to(device)
     if init_state is not None:
         model.load_state_dict(init_state)
     if cfg.optimizer == "SGD":
@@ -673,9 +737,9 @@ def segment(model: nn.Module, recording: np.ndarray, cfg: DiscoConfig,
     return pred.astype(np.int64), log_proba
 
 
-def overlap_rate(gt_points: Sequence[AnnotationPoint], pred_encoded: np.ndarray) -> float:
+def overlap_rate(gt_points: Sequence[AnnotationPoint], pred_encoded: np.ndarray, fs: float = 100.0) -> float:
     labels, times = ana_table(gt_points)
-    gt = dense_labels_from_ana(labels, times)
+    gt = dense_labels_from_ana(labels, times, fs=fs)
     n = min(len(gt), len(pred_encoded))
     if n == 0:
         return float("nan")
@@ -683,8 +747,8 @@ def overlap_rate(gt_points: Sequence[AnnotationPoint], pred_encoded: np.ndarray)
 
 
 def to_ana(pred_encoded: np.ndarray, voltage: Optional[np.ndarray] = None,
-           t0: float = 0.0) -> List[AnnotationPoint]:
-    """``to_ana``: transitions at i/100 s, last row = 99 at (n+1)/100 s."""
+           t0: float = 0.0, fs: float = 100.0) -> List[AnnotationPoint]:
+    """``to_ana``: transitions at i/fs s, last row = 99 at (n+1)/fs s."""
     lut = np.array(ana_labels, dtype=np.int64)
     seg = lut[np.clip(np.asarray(pred_encoded, dtype=np.int64), 0, 6)]
     pts: List[AnnotationPoint] = []
@@ -694,8 +758,8 @@ def to_ana(pred_encoded: np.ndarray, voltage: Optional[np.ndarray] = None,
     starts = np.concatenate([[0], change])
     for s in starts:
         v = float(voltage[s]) if voltage is not None and s < len(voltage) else 0.0
-        pts.append(AnnotationPoint(int(seg[s]), t0 + s / 100, v))
-    pts.append(AnnotationPoint(99, t0 + (len(seg) + 1) / 100, 0.0))
+        pts.append(AnnotationPoint(int(seg[s]), t0 + s / fs, v))
+    pts.append(AnnotationPoint(99, t0 + (len(seg) + 1) / fs, 0.0))
     return pts
 
 

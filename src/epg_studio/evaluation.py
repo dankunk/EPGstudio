@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pyqtgraph as pg
@@ -16,10 +17,206 @@ from PyQt6.QtWidgets import (
 )
 
 from . import theme
-from .epg_io import class_colors, CLASS_NAMES, NUM_CLASSES, Recording, discover_recordings, hour_number, points_to_dense, runs
-from .metrics import evaluate
+from .epg_io import CLASS_NAMES, GRAMMAR, NUM_CLASSES, Recording, discover_recordings, get_class_colors, hour_number, points_to_dense, runs
+from .metrics import _boundary_errors, _event_f1_counts, build_metrics_dict, evaluate
 from .widgets import SegmentBand
 from .workers import TaskWorker
+
+
+class RecordingMetricsAccumulator:
+    """Accumulates per-recording metrics without cross-recording bout/transition leakage."""
+
+    def __init__(self, K: int = NUM_CLASSES):
+        self.K = int(K)
+        self.cm_samples = np.zeros((self.K, self.K), dtype=np.int64)
+        self.cm_sec = np.zeros((self.K, self.K), dtype=np.float64)
+        self.gt_counts = np.zeros(self.K, dtype=np.int64)
+        self.pred_counts = np.zeros(self.K, dtype=np.int64)
+        self.tp25 = np.zeros(self.K, dtype=np.int64)
+        self.fp25 = np.zeros(self.K, dtype=np.int64)
+        self.fn25 = np.zeros(self.K, dtype=np.int64)
+        self.present25 = np.zeros(self.K, dtype=bool)
+        self.tp50 = np.zeros(self.K, dtype=np.int64)
+        self.fp50 = np.zeros(self.K, dtype=np.int64)
+        self.fn50 = np.zeros(self.K, dtype=np.int64)
+        self.present50 = np.zeros(self.K, dtype=bool)
+        self.b_errs: List[List[np.ndarray]] = [[] for _ in range(self.K)]
+        self.valid_trans = 0
+        self.total_trans = 0
+        self.fs_values: List[float] = []
+        self.n_recordings = 0
+
+    def add(self, preds: np.ndarray, targets: np.ndarray, fs: float = 100.0) -> Dict[str, Any]:
+        rec_fs = float(fs) if fs and fs > 0 else 100.0
+        p = np.asarray(preds, dtype=np.int64).ravel()
+        t = np.asarray(targets, dtype=np.int64).ravel()
+        n = min(len(p), len(t))
+        p, t = p[:n], t[:n]
+
+        valid = (t >= 0) & (p >= 0)
+        pv, tv = p[valid], t[valid]
+        cm = np.bincount(tv * self.K + pv, minlength=self.K * self.K).reshape(self.K, self.K).astype(np.int64)
+        self.cm_samples += cm
+        self.cm_sec += cm.astype(np.float64) / rec_fs
+
+        gt_b = [r for r in runs(t) if r[0] >= 0]
+        p_masked = np.where(t >= 0, p, -1)
+        pr_b = [r for r in runs(p_masked) if r[0] >= 0]
+
+        gt_c = np.bincount([b[0] for b in gt_b], minlength=self.K)[:self.K]
+        pr_c = np.bincount([b[0] for b in pr_b], minlength=self.K)[:self.K]
+        self.gt_counts += gt_c
+        self.pred_counts += pr_c
+
+        tp25, fp25, fn25, p25 = _event_f1_counts(gt_b, pr_b, 0.25, self.K)
+        tp50, fp50, fn50, p50 = _event_f1_counts(gt_b, pr_b, 0.50, self.K)
+        self.tp25 += tp25; self.fp25 += fp25; self.fn25 += fn25; self.present25 |= p25
+        self.tp50 += tp50; self.fp50 += fp50; self.fn50 += fn50; self.present50 |= p50
+
+        errs = _boundary_errors(gt_b, pr_b, rec_fs, self.K)
+        for c in range(self.K):
+            if len(errs[c]):
+                self.b_errs[c].append(errs[c])
+
+        trans = [(a[0], b[0]) for a, b in zip(pr_b[:-1], pr_b[1:]) if a[2] == b[1]]
+        self.valid_trans += sum(int(GRAMMAR[a, b]) for a, b in trans)
+        self.total_trans += len(trans)
+        self.fs_values.append(rec_fs)
+        self.n_recordings += 1
+
+        ev25_c = np.where(2 * tp25 + fp25 + fn25 > 0, 2.0 * tp25 / np.maximum(1, 2 * tp25 + fp25 + fn25), 0.0)
+        ev50_c = np.where(2 * tp50 + fp50 + fn50 > 0, 2.0 * tp50 / np.maximum(1, 2 * tp50 + fp50 + fn50), 0.0)
+        bmae_c = np.array([float(e.mean()) if len(e) else np.nan for e in errs], dtype=np.float64)
+        non_empty = [e for e in errs if len(e)]
+        bmae = float(np.mean(np.concatenate(non_empty))) if non_empty else float("nan")
+        grammar = float(sum(int(GRAMMAR[a, b]) for a, b in trans) / len(trans)) if trans else 1.0
+        return build_metrics_dict(
+            cm_samples=cm,
+            cm_sec=cm.astype(np.float64) / rec_fs,
+            gt_counts=gt_c,
+            pred_counts=pr_c,
+            ev25_c=ev25_c,
+            ev25_present=p25,
+            ev50_c=ev50_c,
+            ev50_present=p50,
+            bmae=bmae,
+            bmae_c=bmae_c,
+            grammar=grammar,
+            K=self.K,
+        )
+
+    def finalize(self) -> Dict[str, Any]:
+        d25 = 2 * self.tp25 + self.fp25 + self.fn25
+        d50 = 2 * self.tp50 + self.fp50 + self.fn50
+        ev25_c = np.where(d25 > 0, 2.0 * self.tp25 / np.maximum(1, d25), 0.0)
+        ev50_c = np.where(d50 > 0, 2.0 * self.tp50 / np.maximum(1, d50), 0.0)
+
+        bmae_c = np.full(self.K, np.nan, dtype=np.float64)
+        all_errs: List[np.ndarray] = []
+        for c in range(self.K):
+            if self.b_errs[c]:
+                cat = np.concatenate(self.b_errs[c])
+                bmae_c[c] = float(cat.mean())
+                all_errs.append(cat)
+        bmae = float(np.mean(np.concatenate(all_errs))) if all_errs else float("nan")
+        grammar = float(self.valid_trans / self.total_trans) if self.total_trans > 0 else 1.0
+
+        out = build_metrics_dict(
+            cm_samples=self.cm_samples,
+            cm_sec=self.cm_sec,
+            gt_counts=self.gt_counts,
+            pred_counts=self.pred_counts,
+            ev25_c=ev25_c,
+            ev25_present=self.present25,
+            ev50_c=ev50_c,
+            ev50_present=self.present50,
+            bmae=bmae,
+            bmae_c=bmae_c,
+            grammar=grammar,
+            K=self.K,
+        )
+        out["n_recordings"] = int(self.n_recordings)
+        out["fs_values"] = sorted({round(f, 6) for f in self.fs_values})
+        return out
+
+
+def aggregate_recording_metrics(
+    records: Sequence[Tuple[np.ndarray, np.ndarray, float]],
+    K: int = NUM_CLASSES,
+) -> Dict[str, Any]:
+    """Aggregate metrics over ``(preds, targets, fs)`` tuples without cross-recording leaks."""
+    acc = RecordingMetricsAccumulator(K=K)
+    for preds, targets, fs in records:
+        acc.add(preds, targets, fs=fs)
+    return acc.finalize()
+
+
+def evaluate_dataset(
+    recordings: Sequence[Recording],
+    predictor: Any,
+    *,
+    fs: Optional[float] = None,
+    decoder: Optional[Any] = None,
+    progress: Optional[Callable[..., None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
+    """Evaluate ``predictor`` across ``recordings`` purely in memory."""
+    recs = list(recordings)
+    acc = RecordingMetricsAccumulator(K=NUM_CLASSES)
+    per_recording: List[Dict[str, Any]] = []
+    two_arg = False
+    if progress is not None:
+        try:
+            two_arg = len(inspect.signature(progress).parameters) >= 2
+        except (TypeError, ValueError):
+            two_arg = False
+
+    def _emit(msg: str, frac: float) -> None:
+        if progress is None:
+            return
+        if two_arg:
+            progress(msg, float(frac))
+        else:
+            progress(float(frac))
+
+    n_total = max(1, len(recs))
+    for i, rec in enumerate(recs):
+        if should_stop and should_stop():
+            raise InterruptedError("Evaluation cancelled")
+        _emit(f"{rec.name} ({i + 1}/{len(recs)})", i / n_total)
+        ana = rec.load_ana()
+        if ana is None:
+            continue
+        v = rec.load_signal()
+        rec_fs = float(fs if fs is not None else (getattr(rec, "fs", 100.0) or 100.0))
+        hn = hour_number(rec.signal_paths[0]) if rec.signal_paths else None
+        t0 = (hn - 1) * 3600.0 if hn else 0.0
+
+        sub = lambda f, i=i, name=rec.name: _emit(f"{name} ({i + 1}/{len(recs)})", (i + float(f)) / n_total)
+        if decoder is not None and getattr(predictor, "kind", "") == "segmenter":
+            dense = predictor.predict_dense(v, progress=sub, should_stop=should_stop, decoder=decoder)
+        else:
+            dense = predictor.predict_dense(v, progress=sub, should_stop=should_stop)
+
+        gt = points_to_dense(ana.points, len(v), fs=rec_fs, t0=t0)
+        m = acc.add(dense, gt, fs=rec_fs)
+        per_recording.append({
+            "name": rec.name,
+            "uid": getattr(rec, "uid", ""),
+            "fs": rec_fs,
+            "overlap_rate": float(m["overlap_rate"]),
+            "macro_f1": float(m["macro_f1"]),
+            "pd_f1": float(m["pd_f1"]),
+            "event_f1_50": float(m["event_f1_50"]),
+            "boundary_mae_sec": float(m["boundary_mae_sec"]),
+            "grammar_compliance": float(m["grammar_compliance"]),
+            "n_samples": int(m["n_samples"]),
+        })
+
+    out = acc.finalize()
+    out["per_recording"] = per_recording
+    _emit("Done", 1.0)
+    return out
 
 
 def _card(title: str):
@@ -37,9 +234,10 @@ def _card(title: str):
 
 
 class EvaluationDialog(QDialog):
-    def __init__(self, main):
+    def __init__(self, main, dataset_filter: Optional[Any] = None):
         super().__init__(main)
         self.main = main
+        self.dataset_filter = dataset_filter
         self.setWindowTitle("Evaluate model")
         self.resize(1100, 760)
         self.metrics: Optional[Dict[str, Any]] = None
@@ -138,7 +336,7 @@ class EvaluationDialog(QDialog):
         self.etho.addItem(self.band_pr, ignoreBounds=True)
         rv.addWidget(self.etho, 1)
         legend = QHBoxLayout()
-        for name, col in zip(CLASS_NAMES, class_colors()):
+        for name, col in zip(CLASS_NAMES, get_class_colors()):
             sw = QLabel(f"<span style='color:{col}'>■</span> {name}")
             legend.addWidget(sw)
         legend.addStretch(1)
@@ -170,12 +368,32 @@ class EvaluationDialog(QDialog):
             folders = self.main.train_folders()
             folder = QFileDialog.getExistingDirectory(self, "Folder of annotated recordings (subfolders included)",
                                                       folders[0] if folders else self.main.data_dir)
-            return discover_recordings(folder, recursive=True) if folder else None
+            if not folder:
+                return None
+            recs = discover_recordings(folder, recursive=True)
+            if self.dataset_filter is not None:
+                from .dataset_selection import DatasetFilter, filter_recordings
+                flt = self.dataset_filter
+                if not isinstance(flt, DatasetFilter):
+                    flt = DatasetFilter(
+                        include_datasets=getattr(flt, "include_datasets", None),
+                        exclude_datasets=getattr(flt, "exclude_datasets", None),
+                        include_names=getattr(flt, "include_names", None),
+                        exclude_names=getattr(flt, "exclude_names", None),
+                    )
+                recs = filter_recordings(recs, flt)
+            return recs
         cfg = self._run_config()
         files = [Recording.from_dict(d) for d in cfg.get("recording_files", [])]
         ids = set(cfg.get("val_ids", []))
         if files and ids:
-            return [r for r in files if r.uid in ids and all(os.path.isfile(p) for p in r.signal_paths)]
+            return [
+                r for r in files
+                if r.uid in ids
+                and bool(r.signal_paths)
+                and all(os.path.isfile(p) for p in r.signal_paths)
+                and bool(r.ana_path and os.path.isfile(r.ana_path))
+            ]
         names = set(cfg.get("val_units", []))          # runs from older versions
         return [r for r in discover_recordings(cfg.get("data_dir", "")) if r.name in names]
 
@@ -187,7 +405,7 @@ class EvaluationDialog(QDialog):
         mode = self.target.currentData()
         decoder = self.main._decoder_from_ui()
         if mode == "current":
-            items = [("Current recording", self.main.v.copy(), list(self.main.manual), self.main.t0)]
+            items = [("Current recording", self.main.v.copy(), list(self.main.manual), self.main.t0, float(self.main.fs))]
             recs = None
         else:
             recs = self._recordings_for_target(mode)
@@ -206,26 +424,30 @@ class EvaluationDialog(QDialog):
                 work = []
                 for r in recs:
                     hn = hour_number(r.signal_paths[0])
-                    work.append((r.name, r, None, (hn - 1) * 3600.0 if hn else 0.0))
-            preds, tgts, per = [], [], []
-            for i, (name, src, pts, t0) in enumerate(work):
+                    work.append((r.name, r, None, (hn - 1) * 3600.0 if hn else 0.0, float(r.fs)))
+            acc = RecordingMetricsAccumulator(K=NUM_CLASSES)
+            per = []
+            for i, (name, src, pts, t0, fs) in enumerate(work):
                 if task.stopped():
                     raise InterruptedError
                 task.report(f"{name} ({i + 1}/{len(work)})", i / len(work))
                 if isinstance(src, Recording):
                     v = src.load_signal()
-                    pts = src.load_ana().points
+                    ana = src.load_ana()
+                    if ana is None:
+                        raise ValueError(f"Missing or unreadable .ANA file for recording '{name}'")
+                    pts = ana.points
                 else:
                     v = src
                 sub = lambda f, i=i: task.report(f"{name} ({i + 1}/{len(work)})", (i + f) / len(work))
                 dense = (pred.predict_dense(v, sub, task.stopped, decoder=decoder) if pred.kind == "segmenter"
                          else pred.predict_dense(v, sub, task.stopped))
-                gt = points_to_dense(pts, len(v), 100, t0)
-                m = evaluate(dense, gt, fs=100)
+                gt = points_to_dense(pts, len(v), fs, t0)
+                m = acc.add(dense, gt, fs=fs)
+                step = max(1, int(round(fs)))
                 per.append({"name": name, "overlap": m["overlap_rate"], "macro_f1": m["macro_f1"],
-                            "gt": gt[::100].copy(), "pred": dense[::100].copy(), "t0": t0})
-                preds.append(dense); tgts.append(gt)
-            allm = evaluate(np.concatenate(preds), np.concatenate(tgts), fs=100)
+                            "gt": gt[::step].copy(), "pred": dense[::step].copy(), "t0": t0, "dt": step / fs})
+            allm = acc.finalize()
             return allm, per
 
         self.run_btn.setEnabled(False)
@@ -240,7 +462,8 @@ class EvaluationDialog(QDialog):
         m, per = result
         self.metrics, self.per_rec = m, per
         self.progress.setValue(1000)
-        self.status.setText(f"{len(per)} recording(s), {m['n_samples'] / 100 / 3600:.2f} h of labelled signal. "
+        total_h = float(np.sum(m["gt_durations_sec"])) / 3600.0
+        self.status.setText(f"{len(per)} recording(s), {total_h:.2f} h of labelled signal. "
                             "Samples without a model class (e.g. E1e) are excluded.")
         self.export_btn.setEnabled(True)
         fmt = {"overlap_rate": lambda x: f"{x * 100:.1f}%", "macro_f1": lambda x: f"{x * 100:.1f}%",
@@ -252,7 +475,7 @@ class EvaluationDialog(QDialog):
 
         for c in range(NUM_CLASSES):
             name = QTableWidgetItem(CLASS_NAMES[c])
-            name.setBackground(QBrush(QColor(class_colors()[c])))
+            name.setBackground(QBrush(QColor(get_class_colors()[c])))
             name.setForeground(QBrush(QColor("#101010")))
             self.class_table.setItem(c, 0, name)
             bm = m["boundary_mae_per_class"][c]
@@ -292,13 +515,16 @@ class EvaluationDialog(QDialog):
         if not (0 <= i < len(self.per_rec)):
             return
         p = self.per_rec[i]
+        dt = float(p.get("dt", 1.0))
+        colors = get_class_colors()
         for band, arr in ((self.band_gt, p["gt"]), (self.band_pr, p["pred"])):
             segs = [r for r in runs(arr) if r[0] >= 0]
-            band.set_segments(np.array([p["t0"] + s for _, s, _ in segs], float),
-                              np.array([p["t0"] + e for _, _, e in segs], float),
-                              [QColor(class_colors()[k]) for k, _, _ in segs])
-        self.etho.setXRange(p["t0"], p["t0"] + len(p["gt"]), padding=0.01)
-        self.etho.setLimits(xMin=p["t0"], xMax=p["t0"] + len(p["gt"]))
+            band.set_segments(np.array([p["t0"] + s * dt for _, s, _ in segs], float),
+                              np.array([p["t0"] + e * dt for _, _, e in segs], float),
+                              [QColor(colors[k]) for k, _, _ in segs])
+        span = len(p["gt"]) * dt
+        self.etho.setXRange(p["t0"], p["t0"] + span, padding=0.01)
+        self.etho.setLimits(xMin=p["t0"], xMax=p["t0"] + span)
 
     def export(self):
         if not self.metrics:
@@ -307,26 +533,29 @@ class EvaluationDialog(QDialog):
         if not path:
             return
         m = self.metrics
-        with open(path, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["waveform", "f1", "precision", "recall", "iou", "event_f1_25", "event_f1_50",
-                        "boundary_mae_sec", "bouts_true", "bouts_pred", "seconds_true", "seconds_pred"])
-            for c in range(NUM_CLASSES):
-                bm = m["boundary_mae_per_class"][c]
-                w.writerow([CLASS_NAMES[c], *(round(float(m[k][c]), 4) for k in
-                            ("f1_per_class", "precision_per_class", "recall_per_class", "iou_per_class",
-                             "event_f1_25_per_class", "event_f1_50_per_class")),
-                            "" if not np.isfinite(bm) else round(float(bm), 3),
-                            int(m["gt_bout_counts"][c]), int(m["pred_bout_counts"][c]),
-                            round(float(m["gt_durations_sec"][c]), 1), round(float(m["pred_durations_sec"][c]), 1)])
-            w.writerow([])
-            for k in ("overlap_rate", "macro_f1", "mean_iou", "cohen_kappa", "event_f1_25", "event_f1_50",
-                      "boundary_mae_sec", "grammar_compliance"):
-                w.writerow([k, round(float(m[k]), 4)])
-            w.writerow([])
-            w.writerow(["recording", "overlap_rate", "macro_f1"])
-            for p in self.per_rec:
-                w.writerow([p["name"], round(p["overlap"], 4), round(p["macro_f1"], 4)])
+        try:
+            with open(path, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["waveform", "f1", "precision", "recall", "iou", "event_f1_25", "event_f1_50",
+                            "boundary_mae_sec", "bouts_true", "bouts_pred", "seconds_true", "seconds_pred"])
+                for c in range(NUM_CLASSES):
+                    bm = m["boundary_mae_per_class"][c]
+                    w.writerow([CLASS_NAMES[c], *(round(float(m[k][c]), 4) for k in
+                                ("f1_per_class", "precision_per_class", "recall_per_class", "iou_per_class",
+                                 "event_f1_25_per_class", "event_f1_50_per_class")),
+                                "" if not np.isfinite(bm) else round(float(bm), 3),
+                                int(m["gt_bout_counts"][c]), int(m["pred_bout_counts"][c]),
+                                round(float(m["gt_durations_sec"][c]), 1), round(float(m["pred_durations_sec"][c]), 1)])
+                w.writerow([])
+                for k in ("overlap_rate", "macro_f1", "mean_iou", "cohen_kappa", "event_f1_25", "event_f1_50",
+                          "boundary_mae_sec", "grammar_compliance"):
+                    w.writerow([k, round(float(m[k]), 4)])
+                w.writerow([])
+                w.writerow(["recording", "overlap_rate", "macro_f1"])
+                for p in self.per_rec:
+                    w.writerow([p["name"], round(p["overlap"], 4), round(p["macro_f1"], 4)])
+        except OSError as exc:
+            QMessageBox.critical(self, "Export failed", str(exc))
 
     def reject(self):
         if self.worker is not None and self.worker.isRunning():
