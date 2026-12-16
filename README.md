@@ -128,6 +128,33 @@ EPG Studio requires **Python 3.13+** and **[uv](https://docs.astral.sh/uv/)**.
 
 ---
 
+## Roadmap & Upcoming Publication
+
+* **Method Paper (Coming Soon):** A manuscript describing **EPG Studio** and the **`EPGContextSegmenter`** architecture, training pipeline, and benchmark evaluations in greater detail is currently in preparation.
+* **Release Milestones:** Following this initial **alpha (`v0.2.5-alpha`)** release, we are working toward a **beta release** (incorporating early user feedback, cross-platform packaging improvements, and workflow polish) and ultimately a stable **`v1.0.0` release**.
+
+---
+
+## Citation
+
+If you use EPG Studio in your research or derivative tools, please cite this GitHub release as:
+
+```bibtex
+@misc{kunk2026epgstudio,
+  author       = {Kunk, Daniel},
+  title        = {{EPG Studio}: Desktop Annotation, Deep-Learning Waveform Segmentation, and Feeding-Variable Analysis for Electrical Penetration Graph (EPG) Recordings},
+  year         = {2026},
+  version      = {v0.2.5-alpha},
+  howpublished = {\url{https://github.com/dankunk/EPGstudio/releases/tag/v0.2.5-alpha}},
+  url          = {https://github.com/dankunk/EPGstudio},
+  note         = {GitHub release, version 0.2.5-alpha}
+}
+```
+
+When reporting calculated feeding variables or DiscoEPG baselines, please also cite the foundational references listed under [License & Attribution](#license--attribution) below.
+
+---
+
 ## License & Attribution
 
 EPG Studio is open-source software released under the **[MIT License](LICENSE)** (`Copyright (c) 2026 Daniel Kunk`). You are free to use, modify, and distribute this software for academic or commercial purposes provided the copyright and license notice are preserved. If you use EPG Studio in published research or derivative tools, please credit **Daniel Kunk / EPG Studio** along with the foundational EPG references below when reporting feeding variables or DiscoEPG baselines.
