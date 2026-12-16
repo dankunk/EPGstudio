@@ -10,29 +10,6 @@ import numpy as np
 
 from .epg_io import Recording
 
-DK_DATASETS = frozenset({"dk_ld_bcoa-wheat", "dk_ll_bcoa-wheat"})
-DK_COMBINED_NAME = "DK_BCOA_LD_LL"
-
-KNOWN_DATASETS: Dict[str, str] = {
-    "24h_data": "24h_data",
-    "dk_ld_bcoa-wheat": "DK_LD_BCOA-wheat",
-    "dk_ll_bcoa-wheat": "DK_LL_BCOA-wheat",
-    "dk_bcoa_ld_ll": DK_COMBINED_NAME,
-    "cannabisaphid": "CannabisAphid",
-    "anuradha_epg": "Anuradha_EPG",
-    "arabidopsis-gpa_letkhohao": "Arabidopsis-GPA_LetKhoHao",
-    "bcoa-wheat": "BCOA-Wheat",
-    "bx1_wheat": "BX1_wheat",
-    "beery": "Beery",
-    "empty_wheat": "Empty_Wheat",
-    "mock_wheat": "Mock_wheat",
-    "sorghum aphid": "Sorghum Aphid",
-    "soybeanaphid": "SoybeanAphid",
-    "wheat-rnai aphids": "Wheat-RNAi aphids",
-    "a-pisum-en-medicago_2024-03-09_2101": "a-pisum-en-medicago_2024-03-09_2101",
-}
-
-_PHOTOPERIOD_RE = re.compile(r"^(?:0|8|16)(?:zt|ct)$", re.IGNORECASE)
 _CH_SUFFIX_RE = re.compile(r"[-_]?ch\d+$", re.IGNORECASE)
 
 
@@ -44,8 +21,8 @@ class DatasetFilter:
     exclude_names: Optional[Set[str]] = None
     include_uids: Optional[Set[str]] = None
     exclude_uids: Optional[Set[str]] = None
-    combine_dk: bool = True
     root: Optional[str] = None
+    roots: Optional[Sequence[str]] = None
 
 
 def _primary_path(rec: Recording) -> Optional[str]:
@@ -72,52 +49,64 @@ def _rec_stem(rec: Recording) -> str:
     return name.rsplit("/", 1)[-1]
 
 
-def _raw_dataset_and_subparts(rec: Recording, root: Optional[str] = None) -> Tuple[str, List[str]]:
+def _candidate_roots(root: Optional[str] = None, roots: Optional[Sequence[str]] = None) -> List[str]:
+    raw: List[str] = []
+    if root:
+        raw.append(str(root))
+    if roots:
+        raw.extend(str(r) for r in roots if r)
+    seen: Set[str] = set()
+    out: List[str] = []
+    for r in raw:
+        abs_r = os.path.abspath(r)
+        norm = os.path.normcase(abs_r)
+        if norm not in seen:
+            seen.add(norm)
+            out.append(abs_r)
+    out.sort(key=len, reverse=True)
+    return out
+
+
+def _dataset_and_subparts(
+    rec: Recording,
+    root: Optional[str] = None,
+    roots: Optional[Sequence[str]] = None,
+) -> Tuple[str, List[str]]:
     p = _primary_path(rec)
-    parts = _dir_parts(p)
-    if p and root:
+    if p:
         abs_dir = os.path.dirname(os.path.abspath(p))
-        abs_root = os.path.abspath(root)
-        try:
-            if os.path.commonpath([os.path.normcase(abs_dir), os.path.normcase(abs_root)]) == os.path.normcase(abs_root):
-                rel = os.path.relpath(abs_dir, abs_root)
-                rel_parts = [x for x in rel.replace("\\", "/").split("/") if x and x != "."]
-                if rel_parts:
-                    first = rel_parts[0]
-                    return KNOWN_DATASETS.get(first.lower(), first), rel_parts[1:]
-        except ValueError:
-            pass
+        norm_dir = os.path.normcase(abs_dir)
+        for abs_root in _candidate_roots(root=root, roots=roots):
+            norm_root = os.path.normcase(abs_root)
+            try:
+                if os.path.commonpath([norm_dir, norm_root]) == norm_root:
+                    rel = os.path.relpath(abs_dir, abs_root)
+                    rel_parts = [x for x in rel.replace("\\", "/").split("/") if x and x != "."]
+                    if rel_parts:
+                        return rel_parts[0], rel_parts[1:]
+                    return os.path.basename(abs_root) or "default", []
+            except ValueError:
+                continue
 
-    lower_parts = [x.lower() for x in parts]
-    if "master_epgdataset" in lower_parts:
-        idx = lower_parts.index("master_epgdataset")
-        if idx + 1 < len(parts):
-            ds = parts[idx + 1]
-            return KNOWN_DATASETS.get(ds.lower(), ds), parts[idx + 2:]
-
-    for idx in range(len(parts) - 1, -1, -1):
-        low = lower_parts[idx]
-        if low in KNOWN_DATASETS:
-            return KNOWN_DATASETS[low], parts[idx + 1:]
-
-    if parts:
-        if parts[-1].lower() == "24h" and len(parts) >= 2:
-            return parts[-2], [parts[-1]]
-        return parts[-1], []
+        parts = _dir_parts(p)
+        if parts:
+            return parts[-1], []
 
     name = getattr(rec, "name", "") or ""
     if "/" in name:
         top = name.split("/", 1)[0]
-        return KNOWN_DATASETS.get(top.lower(), top), []
+        return top or "default", []
     return "default", []
 
 
-def dataset_group_for(rec: Recording, combine_dk: bool = True, root: Optional[str] = None) -> str:
+def dataset_group_for(
+    rec: Recording,
+    root: Optional[str] = None,
+    roots: Optional[Sequence[str]] = None,
+) -> str:
     """Return the logical dataset group name for ``rec`` (in-memory path inference)."""
-    raw, _ = _raw_dataset_and_subparts(rec, root=root)
-    if combine_dk and raw.lower() in DK_DATASETS:
-        return DK_COMBINED_NAME
-    return raw
+    grp, _ = _dataset_and_subparts(rec, root=root, roots=roots)
+    return grp
 
 
 def filter_recordings(recordings: Sequence[Recording], flt: Optional[DatasetFilter]) -> List[Recording]:
@@ -135,13 +124,10 @@ def filter_recordings(recordings: Sequence[Recording], flt: Optional[DatasetFilt
 
     out: List[Recording] = []
     for rec in recs:
-        raw_grp = dataset_group_for(rec, combine_dk=False, root=flt.root)
-        comb_grp = dataset_group_for(rec, combine_dk=flt.combine_dk, root=flt.root)
-        ds_candidates = {raw_grp.lower(), comb_grp.lower()}
-
-        if inc_ds is not None and not (ds_candidates & inc_ds):
+        grp = dataset_group_for(rec, root=flt.root, roots=flt.roots).lower()
+        if inc_ds is not None and grp not in inc_ds:
             continue
-        if ds_candidates & exc_ds:
+        if grp in exc_ds:
             continue
 
         rec_name = (getattr(rec, "name", "") or "").lower()
@@ -162,40 +148,34 @@ def filter_recordings(recordings: Sequence[Recording], flt: Optional[DatasetFilt
     return out
 
 
-def stratum_for(rec: Recording, combine_dk: bool = True, root: Optional[str] = None) -> str:
-    """Stratification key for ``rec`` (e.g. photoperiod for DK, subfolder for CannabisAphid)."""
-    raw, sub = _raw_dataset_and_subparts(rec, root=root)
-    grp = DK_COMBINED_NAME if (combine_dk and raw.lower() in DK_DATASETS) else raw
-    if raw.lower() in DK_DATASETS or grp == DK_COMBINED_NAME:
-        for part in sub:
-            if _PHOTOPERIOD_RE.match(part):
-                return f"{grp}/{part}"
-        if sub:
-            return f"{grp}/{sub[0]}"
-        return grp
-    if raw.lower() == "cannabisaphid" and sub:
-        return f"{grp}/{sub[0]}"
-    return grp
+def stratum_for(
+    rec: Recording,
+    root: Optional[str] = None,
+    roots: Optional[Sequence[str]] = None,
+) -> str:
+    """Stratification key for ``rec`` (dataset group plus first subfolder, if any)."""
+    grp, sub = _dataset_and_subparts(rec, root=root, roots=roots)
+    return f"{grp}/{sub[0]}" if sub else grp
 
 
-def split_key_for(rec: Recording, group_by: str = "recording", root: Optional[str] = None) -> str:
+def split_key_for(
+    rec: Recording,
+    group_by: str = "recording",
+    root: Optional[str] = None,
+    roots: Optional[Sequence[str]] = None,
+) -> str:
     """Grouping key so recordings sharing a key stay in the same split."""
     if group_by == "recording":
         return rec.uid
     if group_by != "session":
         raise ValueError(f"Unknown group_by={group_by!r}; expected 'recording' or 'session'")
 
-    raw, sub = _raw_dataset_and_subparts(rec, root=root)
-    if raw.lower() in DK_DATASETS:
-        photo = next((p for p in sub if _PHOTOPERIOD_RE.match(p)), sub[0] if sub else "")
-        sess = sub[-1] if len(sub) >= 2 else (sub[0] if sub else _CH_SUFFIX_RE.sub("", _rec_stem(rec)))
-        return f"{raw}/{photo}/{sess}"
-    if raw.lower() == "24h_data":
-        stem = _rec_stem(rec)
-        sess = _CH_SUFFIX_RE.sub("", stem) or stem
-        return f"{raw}/{sess}"
-    parent = os.path.basename(os.path.dirname(os.path.abspath(_primary_path(rec)))) if _primary_path(rec) else ""
-    return f"{raw}/{parent}"
+    grp, sub = _dataset_and_subparts(rec, root=root, roots=roots)
+    if sub:
+        return f"{grp}/{'/'.join(sub)}"
+    stem = _rec_stem(rec)
+    sess = _CH_SUFFIX_RE.sub("", stem) or stem
+    return f"{grp}/{sess}"
 
 
 def train_val_test_split(
@@ -206,8 +186,8 @@ def train_val_test_split(
     seed: int = 42,
     stratify: bool = True,
     group_by: str = "recording",
-    combine_dk: bool = True,
     root: Optional[str] = None,
+    roots: Optional[Sequence[str]] = None,
 ) -> Tuple[List[Recording], List[Recording], List[Recording]]:
     """Deterministic recording- or session-level train/val/test split with zero leakage."""
     if val_fraction < 0.0 or test_fraction < 0.0 or val_fraction + test_fraction >= 1.0:
@@ -221,10 +201,10 @@ def train_val_test_split(
     groups: Dict[str, List[Recording]] = {}
     group_stratum: Dict[str, str] = {}
     for rec in recs:
-        key = split_key_for(rec, group_by=group_by, root=root)
+        key = split_key_for(rec, group_by=group_by, root=root, roots=roots)
         if key not in groups:
             groups[key] = []
-            group_stratum[key] = stratum_for(rec, combine_dk=combine_dk, root=root) if stratify else "all"
+            group_stratum[key] = stratum_for(rec, root=root, roots=roots) if stratify else "all"
         groups[key].append(rec)
 
     by_stratum: Dict[str, List[str]] = {}
@@ -287,12 +267,12 @@ def train_val_test_split(
 
 def summarize_groups(
     recordings: Sequence[Recording],
-    combine_dk: bool = True,
     root: Optional[str] = None,
+    roots: Optional[Sequence[str]] = None,
 ) -> Dict[str, int]:
     """Return recording counts per logical dataset group."""
     counts: Dict[str, int] = {}
     for rec in recordings:
-        grp = dataset_group_for(rec, combine_dk=combine_dk, root=root)
+        grp = dataset_group_for(rec, root=root, roots=roots)
         counts[grp] = counts.get(grp, 0) + 1
     return dict(sorted(counts.items()))

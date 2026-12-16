@@ -6,11 +6,11 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtWidgets import QStyledItemDelegate
+from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtWidgets import QAbstractItemView, QHeaderView, QStyledItemDelegate, QTableView
 from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen
 
-from .epg_io import END_CODES, AnnotationPoint, waveform_color, waveform_name
+from .epg_io import END_CODES, AnnotationPoint, waveform_color, waveform_name, waveforms
 from . import theme
 
 
@@ -453,6 +453,144 @@ class AnnotationTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.TextAlignmentRole and c in (0, 2, 3, 5, 6):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter) if c in (2, 3, 5) else int(Qt.AlignmentFlag.AlignCenter)
         return None
+
+
+class AnnotationTableView(QTableView):
+    """Annotation table that sizes columns to never clip headers or values,
+    expanding proportionally when extra width is available and scrolling
+    horizontally when the dock is narrow."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._fitting = False
+        self._user_resized = False
+        self._last_hidden_mask: Optional[Tuple[bool, ...]] = None
+
+        self.setAlternatingRowColors(True)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setWordWrap(False)
+        self.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.verticalHeader().setVisible(False)
+        self.verticalHeader().setDefaultSectionSize(22)
+
+        hh = self.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hh.setStretchLastSection(False)
+        hh.setHighlightSections(False)
+        hh.setTextElideMode(Qt.TextElideMode.ElideNone)
+        hh.setMinimumSectionSize(22)
+        hh.sectionResized.connect(self._on_section_resized)
+
+    def _on_section_resized(self, _logical_index: int, _old_size: int, _new_size: int) -> None:
+        if not self._fitting and self.isVisible():
+            self._user_resized = True
+
+    def _column_min_widths(self) -> Dict[int, int]:
+        model = self.model()
+        if model is None:
+            return {}
+        n_cols = model.columnCount()
+        hh_fm = self.horizontalHeader().fontMetrics()
+        cell_fm = self.fontMetrics()
+        wave_names = [w.name for w in waveforms()] or ["pd-II3"]
+        longest_wave = max(wave_names, key=lambda s: cell_fm.horizontalAdvance(s))
+        points = getattr(model, "points", ())
+        durations = getattr(model, "durations", ())
+
+        min_widths: Dict[int, int] = {}
+        for c in range(n_cols):
+            if self.isColumnHidden(c):
+                continue
+            hdr = str(model.headerData(c, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or "")
+            hdr_w = hh_fm.horizontalAdvance(hdr) + (12 if c == 6 else 14)
+
+            if c == 0:
+                sample = max((str(p.code) for p in points), key=len, default="12")
+                if len(sample) < 2:
+                    sample = "12"
+            elif c in (1, 4):
+                sample = longest_wave
+            elif c == 2:
+                sample = max((f"{p.time_sec:.2f}" for p in points), key=len, default="28800.00")
+                if len(sample) < 8:
+                    sample = "28800.00"
+            elif c == 3:
+                sample = max((f"{float(d):.2f}" for d in durations), key=len, default="14400.00")
+                if len(sample) < 8:
+                    sample = "14400.00"
+            elif c == 5:
+                sample = "999.99"
+            else:
+                sample = "!"
+
+            cell_w = cell_fm.horizontalAdvance(sample) + (12 if c == 6 else 14)
+            min_widths[c] = max(24 if c == 6 else 36, hdr_w, cell_w)
+        return min_widths
+
+    def fit_columns(self, force: bool = False) -> None:
+        if self._user_resized and not force:
+            return
+        model = self.model()
+        if model is None:
+            return
+        min_widths = self._column_min_widths()
+        if not min_widths:
+            return
+
+        avail = self.viewport().width()
+        if avail <= 0:
+            avail = max(0, self.width() - 2)
+
+        total_min = sum(min_widths.values())
+        widths = dict(min_widths)
+        if avail > total_min:
+            extra = avail - total_min
+            flex = [c for c in (1, 2, 3, 4, 5) if c in min_widths] or list(min_widths.keys())
+            weight_sum = sum(min_widths[c] for c in flex)
+            if weight_sum > 0:
+                distributed = 0
+                for c in flex:
+                    share = int(extra * min_widths[c] / weight_sum)
+                    widths[c] += share
+                    distributed += share
+                rem = extra - distributed
+                if rem > 0:
+                    widest = max(flex, key=lambda c: min_widths[c])
+                    widths[widest] += rem
+
+        self._fitting = True
+        try:
+            for c, w in widths.items():
+                if self.columnWidth(c) != w:
+                    self.setColumnWidth(c, w)
+        finally:
+            self._fitting = False
+
+    def reset_column_sizing(self) -> None:
+        self._user_resized = False
+        self.fit_columns(force=True)
+
+    def sync_hidden_columns(self) -> None:
+        model = self.model()
+        if model is None:
+            return
+        mask = tuple(self.isColumnHidden(c) for c in range(model.columnCount()))
+        if mask != self._last_hidden_mask:
+            self._last_hidden_mask = mask
+            self.reset_column_sizing()
+        else:
+            self.fit_columns(force=False)
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        self.fit_columns(force=False)
+
+    def showEvent(self, ev) -> None:
+        super().showEvent(ev)
+        QTimer.singleShot(0, lambda: self.fit_columns(force=False))
 
 
 class WaveformDelegate(QStyledItemDelegate):

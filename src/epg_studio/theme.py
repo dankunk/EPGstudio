@@ -183,7 +183,7 @@ QPushButton[role="primary"]:hover {{ background: {t['ACCENT_HOVER']}; }}
 QPushButton[role="primary"]:disabled {{ background: {t['SURFACE']}; border-color: {t['BORDER']}; color: {t['DISABLED']}; }}
 QPushButton[role="danger"] {{ background: {t['DANGER_BG']}; border-color: {t['DANGER']}; color: {t['DANGER_TEXT']}; }}
 QPushButton[role="danger"]:hover {{ background: {t['DANGER_HOVER']}; }}
-QPushButton[role="wave"] {{ text-align: left; padding: 5px 8px; font-weight: 600; }}
+QPushButton[role="wave"] {{ text-align: left; padding: 4px 6px; font-weight: 600; }}
 QPushButton[role="warning-link"] {{ text-align: left; color: {t['WARNING']}; background: transparent; border: none; padding: 2px; }}
 QPushButton[role="warning-link"]:hover {{ text-decoration: underline; background: transparent; }}
 QPushButton[role="accent-link"] {{ text-align: left; color: {t['ACCENT']}; background: transparent; border: none; padding: 0px; }}
@@ -216,7 +216,7 @@ QFrame[role="navbar"] {{ background: {t['PANEL']}; border-top: 1px solid {t['BOR
 
 QTableView {{ background: {t['SURFACE']}; alternate-background-color: {t['ALT_ROW']}; border: 1px solid {t['BORDER']};
              gridline-color: {t['BORDER']}; selection-background-color: {t['ACCENT_DIM']}; selection-color: white; }}
-QHeaderView::section {{ background: {t['PANEL']}; color: {t['MUTED']}; padding: 4px 6px; border: none;
+QHeaderView::section {{ background: {t['PANEL']}; color: {t['MUTED']}; padding: 4px 5px; border: none;
                        border-right: 1px solid {t['BORDER']}; border-bottom: 1px solid {t['BORDER']}; }}
 QTableCornerButton::section {{ background: {t['PANEL']}; border: none; }}
 

@@ -59,6 +59,8 @@ def make_dataset_filter(
     exclude_names: Optional[Set[str]] = None,
     include_uids: Optional[Set[str]] = None,
     exclude_uids: Optional[Set[str]] = None,
+    root: Optional[str] = None,
+    roots: Optional[Sequence[str]] = None,
 ) -> DatasetFilter:
     return DatasetFilter(
         include_datasets=include_datasets,
@@ -67,11 +69,17 @@ def make_dataset_filter(
         exclude_names=exclude_names,
         include_uids=include_uids,
         exclude_uids=exclude_uids,
+        root=root,
+        roots=list(roots) if roots is not None else None,
     )
 
 
-def get_dataset_group(rec: Recording, combine_dk: bool = True) -> str:
-    return dataset_group_for(rec, combine_dk=combine_dk)
+def get_dataset_group(
+    rec: Recording,
+    root: Optional[str] = None,
+    roots: Optional[Sequence[str]] = None,
+) -> str:
+    return dataset_group_for(rec, root=root, roots=roots)
 
 
 def apply_dataset_filter(recordings: Sequence[Recording], flt: Optional[DatasetFilter]) -> List[Recording]:
@@ -646,10 +654,12 @@ class AnnotationController(QObject):
         win.table_model.set_data(win.manual, win.pred, end, issues)
         win.table.setColumnHidden(4, not win.pred)
         win.table.setColumnHidden(5, not win.pred)
+        win.table.sync_hidden_columns()
         win.pred_model.set_data(win.pred, win.manual if len(win.manual) > 1 else [], end)
         win.pred_table.setColumnHidden(4, len(win.manual) <= 1)
         win.pred_table.setColumnHidden(5, len(win.manual) <= 1)
         win.pred_table.setColumnHidden(6, True)
+        win.pred_table.sync_hidden_columns()
         self._update_track_labels()
         win.plot_ctrl._update_cursor_status()
         win._update_enabled()
@@ -1443,6 +1453,7 @@ class WorkflowController(QObject):
             exclude_datasets=sorted(win._excluded_datasets) or None,
             exclude_names=set(win._excluded_names) or None,
             exclude_uids=set(getattr(win, "_excluded_uids", ())) or None,
+            roots=self.train_folders() or None,
         )
 
     def set_dataset_filter(

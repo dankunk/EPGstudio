@@ -9,19 +9,22 @@ wheels/
 # Virtual environments
 .venv
 
-# epgData files
-epgData/**/*.ANA
-epgData/**/*.D[0-9][0-9]
-epgData/**/*.A[0-9][0-9]
-epgData/**/*.txt
-epgData/**/*.aq8
+# Local caches, OS junk & logs
+.DS_Store
+Thumbs.db
+.pytest_cache/
+.coverage
+*.log
 
+# epgData files (keep only README.md; never commit raw recordings or annotations)
+epgData/*
+!epgData/README.md
 
 # Models
 models/*
-# Commit the v2 model
+# Commit the shipped v2 model (exclude resume checkpoint last_model.pt)
 !models/261201_010808.segmenter.MasterModelv2.n=215/
-
+models/**/last_model.pt
 
 # epgInventory output
 epgInventory/output/*

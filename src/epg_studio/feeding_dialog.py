@@ -306,6 +306,8 @@ class FeedingVariablesDialog(QDialog):
         self.sources_table.setAlternatingRowColors(True)
         self.sources_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.sources_table.setWordWrap(False)
+        self.sources_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.sources_table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         sh = self.sources_table.horizontalHeader()
         sh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         sh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
@@ -693,11 +695,16 @@ class FeedingVariablesDialog(QDialog):
         self.table_model.set_dataframe(df)
         self._update_dim_badge()
         if not df.empty:
+            header_fm = self.result_table.horizontalHeader().fontMetrics()
             cols_to_size = min(len(df.columns), 14)
             for c in range(cols_to_size):
                 self.result_table.resizeColumnToContents(c)
                 w = self.result_table.columnWidth(c)
-                self.result_table.setColumnWidth(c, max(75, min(260, w + 10)))
+                hdr_w = header_fm.horizontalAdvance(str(df.columns[c])) + 22
+                self.result_table.setColumnWidth(c, max(75, hdr_w, min(260, w + 10)))
+            for c in range(cols_to_size, len(df.columns)):
+                hdr_w = header_fm.horizontalAdvance(str(df.columns[c])) + 22
+                self.result_table.setColumnWidth(c, max(84, min(220, hdr_w)))
 
     def _on_result_search(self, text: str) -> None:
         self.proxy_model.set_search_text(text)

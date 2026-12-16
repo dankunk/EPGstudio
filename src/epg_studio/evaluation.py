@@ -12,8 +12,8 @@ import pyqtgraph as pg
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QBrush, QColor
 from PyQt6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMessageBox,
-    QProgressBar, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QAbstractItemView, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QMessageBox, QProgressBar, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from . import theme
@@ -295,8 +295,15 @@ class EvaluationDialog(QDialog):
         self.class_table.setHorizontalHeaderLabels(["Waveform", "F1", "Precision", "Recall", "IoU", "Event F1@0.5",
                                                     "Boundary (s)", "Bouts true / pred", "Hours true / pred"])
         self.class_table.verticalHeader().setVisible(False)
-        self.class_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.class_table.setWordWrap(False)
+        self.class_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.class_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        ch = self.class_table.horizontalHeader()
+        ch.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        ch.setStretchLastSection(False)
+        ch.setTextElideMode(Qt.TextElideMode.ElideNone)
         self.class_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._fit_class_table()
         self.tabs.addTab(self.class_table, "Per waveform")
 
         self.cm_table = QTableWidget(NUM_CLASSES, NUM_CLASSES)
@@ -353,13 +360,63 @@ class EvaluationDialog(QDialog):
         except Exception:
             return {}
 
+    def _fit_class_table(self) -> None:
+        tbl = self.class_table
+        hh = tbl.horizontalHeader()
+        hh_fm = hh.fontMetrics()
+        cell_fm = tbl.fontMetrics()
+        mins: List[int] = []
+        for c in range(tbl.columnCount()):
+            hdr = tbl.horizontalHeaderItem(c).text() if tbl.horizontalHeaderItem(c) else ""
+            w = hh_fm.horizontalAdvance(hdr) + 18
+            for r in range(tbl.rowCount()):
+                it = tbl.item(r, c)
+                if it is not None and it.text():
+                    w = max(w, cell_fm.horizontalAdvance(it.text()) + 16)
+            mins.append(max(56, w))
+        avail = tbl.viewport().width()
+        if avail <= 0:
+            avail = max(0, self.width() - 48)
+        total = sum(mins)
+        widths = list(mins)
+        if avail > total and total > 0:
+            extra = avail - total
+            dist = 0
+            for c, m_w in enumerate(mins):
+                add = int(extra * m_w / total)
+                widths[c] += add
+                dist += add
+            widths[-1] += extra - dist
+        for c, w in enumerate(widths):
+            tbl.setColumnWidth(c, w)
+
+    def _has_local_val_recordings(self, cfg: dict) -> bool:
+        val_ids = set(cfg.get("val_ids", []))
+        files = cfg.get("recording_files", [])
+        if files and val_ids:
+            for d in files:
+                if d.get("uid") not in val_ids:
+                    continue
+                sigs = d.get("signals") or []
+                ana = d.get("ana") or ""
+                if sigs and all(os.path.isfile(p) for p in sigs) and ana and os.path.isfile(ana):
+                    return True
+            return False
+        data_dir = cfg.get("data_dir", "")
+        return bool(data_dir and os.path.isdir(data_dir))
+
     def _sync_targets(self):
         self.target.clear()
         if self.main.has_signal():
             self.target.addItem("Current recording (manual track)", "current")
         cfg = self._run_config()
         val_names = cfg.get("val_units", [])
-        if cfg.get("architecture") == "segmenter" and cfg.get("train", {}).get("split_mode") == "recording" and val_names:
+        if (
+            cfg.get("architecture") == "segmenter"
+            and cfg.get("train", {}).get("split_mode") == "recording"
+            and val_names
+            and self._has_local_val_recordings(cfg)
+        ):
             self.target.addItem(f"Held-out validation recordings ({len(val_names)})", "val")
         self.target.addItem("Folder of annotated recordings…", "folder")
 
@@ -380,6 +437,10 @@ class EvaluationDialog(QDialog):
                         exclude_datasets=getattr(flt, "exclude_datasets", None),
                         include_names=getattr(flt, "include_names", None),
                         exclude_names=getattr(flt, "exclude_names", None),
+                        include_uids=getattr(flt, "include_uids", None),
+                        exclude_uids=getattr(flt, "exclude_uids", None),
+                        root=getattr(flt, "root", None),
+                        roots=getattr(flt, "roots", None),
                     )
                 recs = filter_recordings(recs, flt)
             return recs
@@ -508,6 +569,7 @@ class EvaluationDialog(QDialog):
         for p in per:
             self.rec_combo.addItem(f"{p['name']} — overlap {p['overlap'] * 100:.1f}%, macro F1 {p['macro_f1'] * 100:.1f}%")
         self.rec_combo.blockSignals(False)
+        self._fit_class_table()
         self._draw_ethogram()
 
     def _draw_ethogram(self):

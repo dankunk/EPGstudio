@@ -9,6 +9,7 @@ from collections import OrderedDict
 from typing import Iterable, List, Optional, Sequence
 
 import numpy as np
+import torch  # Import torch before PyQt6 on Windows to avoid DLL loader conflicts
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence
@@ -50,7 +51,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import disco, theme
+from . import __version__, disco, theme
 from .decoding import DecoderConfig
 from .epg_io import AnnotationPoint, Recording, set_waveforms, waveforms
 from .inference import PredictorCache
@@ -64,6 +65,7 @@ from .ui_controllers import (
 )
 from .widgets import (
     AnnotationTableModel,
+    AnnotationTableView,
     MarkerLayer,
     SegmentBand,
     TimeDelegate,
@@ -208,6 +210,7 @@ class EPGStudio(QMainWindow):
             sb.setKeyboardTracking(False)
             if sb is self.y_span or not add_step_buttons(sb):
                 sb.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.PlusMinus)
+        self.refresh_tracks()
         self.refresh_dataset_summary()
         self.refresh_models()
         self._refresh_start_options()
@@ -642,6 +645,8 @@ class EPGStudio(QMainWindow):
 
         h = mb.addMenu("&Help")
         h.addAction(QAction("Keyboard shortcuts", self, shortcut=QKeySequence("F1"), triggered=self.show_shortcuts))
+        h.addSeparator()
+        h.addAction(QAction("About EPG Studio…", self, triggered=self.show_about))
 
         self._rebuild_wave_shortcuts()
         self.addActions([self.act_undo, self.act_redo, self.act_delete, self.act_spec_power])
@@ -669,22 +674,13 @@ class EPGStudio(QMainWindow):
         sa = QScrollArea()
         sa.setWidgetResizable(True)
         sa.setFrameShape(QFrame.Shape.NoFrame)
-        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         sa.setWidget(w)
         return sa
 
-    def _make_table(self, model: AnnotationTableModel, editable: bool) -> QTableView:
-        t = QTableView()
+    def _make_table(self, model: AnnotationTableModel, editable: bool) -> AnnotationTableView:
+        t = AnnotationTableView()
         t.setModel(model)
-        t.setAlternatingRowColors(True)
-        t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        t.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        t.verticalHeader().setVisible(False)
-        t.verticalHeader().setDefaultSectionSize(22)
-        hh = t.horizontalHeader()
-        hh.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for col in (0, 6):
-            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         if editable:
             t.setEditTriggers(
                 QAbstractItemView.EditTrigger.DoubleClicked
@@ -886,7 +882,7 @@ class EPGStudio(QMainWindow):
         r2.addWidget(self.models_edit, 1)
         r2.addWidget(b2)
         f.addRow("Save models to", r2)
-        self.run_name = QLineEdit("rpadi")
+        self.run_name = QLineEdit("epg_model")
         f.addRow("Run name", self.run_name)
         lay.addWidget(g)
 
@@ -1209,13 +1205,13 @@ class EPGStudio(QMainWindow):
 
     @pyqtSlot()
     def _resize_dock_default(self):
-        self.resizeDocks([self.dock], [max(340, int(self.width() * 0.28))], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.dock], [max(390, int(self.width() * 0.28))], Qt.Orientation.Horizontal)
 
     def reset_layout(self):
         self.dock.setFloating(False)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
         self.dock.show()
-        self.resizeDocks([self.dock], [max(340, int(self.width() * 0.28))], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.dock], [max(390, int(self.width() * 0.28))], Qt.Orientation.Horizontal)
         h = max(400, self.splitter.height())
         self.splitter.setSizes([int(h * 0.13), int(h * 0.64), int(h * 0.23)])
 
@@ -1287,7 +1283,7 @@ class EPGStudio(QMainWindow):
         for i, w in enumerate(shown):
             k = key_text(w.key)
             b = _button(
-                f"{k}   {w.name}" if k else w.name,
+                f"{k}  {w.name}" if k else w.name,
                 "wave",
                 f"Insert {w.name} ({w.desc or 'code ' + str(w.code)}) at the cursor"
                 + (f"  —  key {k}" if k else "")
@@ -1339,6 +1335,8 @@ class EPGStudio(QMainWindow):
         self._rebuild_wave_buttons()
         self._rebuild_wave_shortcuts()
         self.refresh_tracks()
+        self.table.fit_columns(force=False)
+        self.pred_table.fit_columns(force=False)
         self.statusBar().showMessage("Waveform settings saved", 4000)
 
     def _on_insert_mode(self, at_cursor: bool):
@@ -1380,8 +1378,8 @@ class EPGStudio(QMainWindow):
             ("Click", "Place the cursor"),
             ("Drag marker", "Move a transition"),
             ("Right-click marker", "Change code / delete"),
-            ("Del", "Delete selected marker"),
-            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
+            ("Del / Backspace", "Delete selected marker"),
+            ("Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y", "Undo / redo"),
             ("Wheel", "Zoom time"),
             ("Shift+wheel", "Pan voltage"),
             ("Ctrl+wheel", "Zoom voltage"),
@@ -1392,12 +1390,28 @@ class EPGStudio(QMainWindow):
             ("F", "Fit voltage axis"),
             ("W", "Snap to the selected time window"),
             ("Ctrl+← / →", "Previous / next hour"),
-            ("Ctrl+S", "Save .ANA"),
+            ("Ctrl+O", "Open recording"),
+            ("Ctrl+S / Ctrl+Shift+S", "Save .ANA / Save .ANA as…"),
+            ("Ctrl+Shift+V", "Copy predictions in visible window to manual"),
             ("Ctrl+T", "Spectrogram & Spectral Power popup"),
             ("Ctrl+Shift+F", "Feeding Variables…"),
+            ("Ctrl+,", "Waveforms, keys and colours…"),
         ]
         html = "<table cellspacing='6'>" + "".join(f"<tr><td><b>{k}</b></td><td>{v}</td></tr>" for k, v in rows) + "</table>"
         QMessageBox.information(self, "Keyboard shortcuts", html)
+
+    def show_about(self):
+        QMessageBox.about(
+            self,
+            f"About {APP_NAME}",
+            f"<h3>{APP_NAME} v{__version__} (Alpha)</h3>"
+            "<p>PyQt6 / PyQtGraph desktop application and PyTorch pipeline for annotating, "
+            "training, evaluating, predicting, and quantifying Electrical Penetration Graph (EPG) recordings.</p>"
+            "<p><b>Alpha notice:</b> Pre-1.0 release. Always back up raw recordings and <code>.ANA</code> "
+            "annotations, work on copies, and review AI predictions manually before analysis.</p>"
+            "<p>Released under the MIT License · Copyright (c) 2026 Daniel Kunk<br>"
+            "<a href='https://github.com/dankunk/EPGstudio'>https://github.com/dankunk/EPGstudio</a></p>",
+        )
 
     # ------------------------------------------------------------------ theme & spectrogram popup
     def toggle_spectrogram_power(self):
@@ -1456,6 +1470,10 @@ class EPGStudio(QMainWindow):
             self.monitor.apply_theme()
         if self._spec_power_dlg is not None:
             self._spec_power_dlg.apply_theme()
+        if hasattr(self, "table"):
+            self.table.fit_columns(force=False)
+        if hasattr(self, "pred_table"):
+            self.pred_table.fit_columns(force=False)
 
     # ------------------------------------------------------------------ forwarding slots / API
     def eventFilter(self, obj: QObject, ev: QEvent) -> bool:

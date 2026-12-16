@@ -57,7 +57,11 @@ def report_rows(rep: DiscoveryReport, fs: float = 100.0) -> List[Tuple[str, str,
     return rows
 
 
-def _table_entries(rep: DiscoveryReport, fs: float = 100.0) -> List[dict]:
+def _table_entries(
+    rep: DiscoveryReport,
+    fs: float = 100.0,
+    roots: Optional[List[str]] = None,
+) -> List[dict]:
     entries: List[dict] = []
     for r in rep.recordings:
         try:
@@ -67,12 +71,10 @@ def _table_entries(rep: DiscoveryReport, fs: float = 100.0) -> List[dict]:
         except OSError:
             h_txt = ""
         exts = ", ".join(os.path.splitext(p)[1] for p in r.signal_paths)
-        ds = get_dataset_group(r)
-        raw_ds = get_dataset_group(r, combine_dk=False)
+        ds = get_dataset_group(r, roots=roots)
         entries.append({
             "status": STATUS_MATCHED,
             "dataset": ds,
-            "raw_dataset": raw_ds,
             "name": r.name,
             "uid": getattr(r, "uid", "") or "",
             "files": f"{len(r.signal_paths)} ({exts})",
@@ -85,7 +87,6 @@ def _table_entries(rep: DiscoveryReport, fs: float = 100.0) -> List[dict]:
         entries.append({
             "status": STATUS_NO_ANA,
             "dataset": ds,
-            "raw_dataset": ds,
             "name": os.path.splitext(os.path.basename(p))[0],
             "uid": "",
             "files": os.path.basename(p),
@@ -98,7 +99,6 @@ def _table_entries(rep: DiscoveryReport, fs: float = 100.0) -> List[dict]:
         entries.append({
             "status": STATUS_NO_SIGNAL,
             "dataset": ds,
-            "raw_dataset": ds,
             "name": os.path.splitext(os.path.basename(p))[0],
             "uid": "",
             "files": "",
@@ -171,7 +171,7 @@ class DatasetReportDialog(QDialog):
         self.rep, self.folders, self.recursive = rep, folders, recursive
         self.selection_mode = selection_mode
         self.rows = report_rows(rep, fs)
-        self._entries = _table_entries(rep, fs)
+        self._entries = _table_entries(rep, fs, roots=folders)
         self._excluded_datasets: Set[str] = {str(x).strip() for x in (excluded_datasets or ()) if str(x).strip()}
         self._excluded_names: Set[str] = {str(x).strip() for x in (excluded_names or ()) if str(x).strip()}
         self._excluded_uids: Set[str] = {str(x) for x in (excluded_uids or ()) if str(x)}
@@ -255,7 +255,6 @@ class DatasetReportDialog(QDialog):
                 meta = {
                     "status": entry["status"],
                     "dataset": entry["dataset"],
-                    "raw_dataset": entry.get("raw_dataset", entry["dataset"]),
                     "name": entry["name"],
                     "uid": entry["uid"],
                 }
@@ -349,6 +348,7 @@ class DatasetReportDialog(QDialog):
             exclude_datasets=self.selected_excluded_datasets or None,
             exclude_names=self.selected_excluded_names or None,
             exclude_uids=self.selected_excluded_uids or None,
+            roots=self.folders or None,
         )
 
     def _excluded_datasets_lower(self) -> Set[str]:
@@ -365,28 +365,12 @@ class DatasetReportDialog(QDialog):
             }
 
     def _is_dataset_group_checked(self, ds: str) -> bool:
-        exc_ds = self._excluded_datasets_lower()
-        ds_low = ds.lower()
-        if ds_low in exc_ds:
-            return False
-        group_entries = [
-            e for e in self._entries
-            if e["status"] == STATUS_MATCHED and e["dataset"].lower() == ds_low
-        ]
-        if group_entries and all(
-            str(e.get("raw_dataset") or e["dataset"]).lower() in exc_ds
-            for e in group_entries
-        ):
-            return False
-        return True
+        return ds.lower() not in self._excluded_datasets_lower()
 
     def _is_entry_included(self, meta: Optional[dict]) -> bool:
         if not meta or meta["status"] != STATUS_MATCHED:
             return False
-        exc_ds = self._excluded_datasets_lower()
-        ds_low = str(meta.get("dataset") or "").lower()
-        raw_low = str(meta.get("raw_dataset") or meta.get("dataset") or "").lower()
-        if ds_low in exc_ds or raw_low in exc_ds:
+        if str(meta.get("dataset") or "").lower() in self._excluded_datasets_lower():
             return False
         if str(meta.get("name") or "").lower() in self._excluded_names_lower():
             return False
@@ -464,18 +448,13 @@ class DatasetReportDialog(QDialog):
     def _on_dataset_toggled(self, dataset: str, checked: bool):
         canon = next((k for k in self.dataset_checks if k.lower() == dataset.lower()), dataset)
         canon_low = canon.lower()
-        target_low = dataset.lower()
         if checked:
-            to_clear = {canon, dataset}
-            for e in self._entries:
-                if e["status"] == STATUS_MATCHED and e["dataset"].lower() == canon_low:
-                    to_clear.add(str(e.get("raw_dataset") or e["dataset"]))
-            self._remove_excluded_datasets(*to_clear)
+            self._remove_excluded_datasets(canon, dataset)
             for r in range(self.table.rowCount()):
                 meta = self._row_meta(r)
                 if not meta or meta["status"] != STATUS_MATCHED:
                     continue
-                if meta["dataset"].lower() == canon_low or str(meta.get("raw_dataset") or "").lower() == target_low:
+                if meta["dataset"].lower() == canon_low:
                     self._include_entry(meta, dataset_being_enabled=meta["dataset"])
         else:
             if canon_low not in self._excluded_datasets_lower():
@@ -512,12 +491,10 @@ class DatasetReportDialog(QDialog):
             return
         checked = item.checkState() == Qt.CheckState.Checked
         ds = meta["dataset"]
-        raw_ds = str(meta.get("raw_dataset") or ds)
         row = item.row()
         if checked:
-            exc_ds = self._excluded_datasets_lower()
-            if ds.lower() in exc_ds or raw_ds.lower() in exc_ds:
-                self._remove_excluded_datasets(ds, raw_ds)
+            if ds.lower() in self._excluded_datasets_lower():
+                self._remove_excluded_datasets(ds)
                 for r in range(self.table.rowCount()):
                     other = self._row_meta(r)
                     if r != row and other and other["status"] == STATUS_MATCHED and other["dataset"].lower() == ds.lower():

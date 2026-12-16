@@ -9,19 +9,30 @@ authors = [
     { name = "Daniel Kunk", email = "daniel.kunk@colostate.edu" }
 ]
 requires-python = ">=3.13"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
     "numba>=0.68.1",
     "numpy>=1.24.0",
     "openpyxl>=3.1.0",
     "pandas>=2.0.0",
-    "pyopengl>=3.1.7",
     "pyqt6>=6.6.0",
     "pyqtgraph>=0.13.3",
     "scipy>=1.11.0",
     "torch>=2.6.0",
-    "torchaudio>=2.6.0",
-    "torchvision>=0.21.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/dankunk/EPGstudio"
+Repository = "https://github.com/dankunk/EPGstudio"
+Issues = "https://github.com/dankunk/EPGstudio/issues"
+Documentation = "https://github.com/dankunk/EPGstudio/blob/master/docs/USER_GUIDE.md"
 
 [project.scripts]
 epg-studio = "epg_studio.app:main"

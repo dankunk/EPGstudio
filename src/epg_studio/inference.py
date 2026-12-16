@@ -175,8 +175,9 @@ def describe_run(run_dir: str) -> ModelInfo:
         ov, f1 = cfg.get("best_val_overlap"), cfg.get("best_val_macro_f1")
         perf = f"val overlap {ov * 100:.1f}%, macro F1 {f1 * 100:.1f}%" if isinstance(ov, (int, float)) and isinstance(f1, (int, float)) else "not validated"
         dec = cfg.get("decoder_config", {})
+        n_recs = cfg.get("n_recordings") if isinstance(cfg.get("n_recordings"), int) else len(cfg.get("recordings", []))
         details = (f"Context segmenter, epoch {cfg.get('best_epoch', '?')} - {perf}\n"
-                   f"{len(cfg.get('recordings', []))} recordings - decoder min-duration x{dec.get('duration_scale', 1.0)}, "
+                   f"{n_recs} recordings - decoder min-duration x{dec.get('duration_scale', 1.0)}, "
                    f"prior {dec.get('prior_weight', 0.5)}")
         return ModelInfo(path, "segmenter", name, details)
     if arch.startswith("disco"):
