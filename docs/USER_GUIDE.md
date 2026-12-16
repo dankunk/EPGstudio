@@ -167,6 +167,15 @@ dataset/
 * **Fit Voltage (`F`):** Press **`F`** to auto-fit the Y-axis to the visible signal (`0.5–99.5%` percentile range).
 * **Layout & Theme:** Switch between **Dark mode** and **Light mode** on the toolbar (`View -> Theme`), resize or undock the **Workflow** pane, or restore defaults via **`View -> Reset layout`**.
 
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/main_workspace_dark.jpg">
+    <source media="(prefers-color-scheme: light)" srcset="images/main_workspace_light.jpg">
+    <img alt="EPG Studio main workspace with overview bar, zoomed EPG trace, embedded 0–25 Hz spectrogram, and Workflow annotation dock" src="images/main_workspace_dark.jpg" width="760">
+  </picture>
+  <p><em>Main workspace showing overview navigation, zoomed EPG trace (<code>pd</code>, <code>C</code>, <code>E1</code>), live 0–25 Hz spectrogram, and the Annotate dock.</em></p>
+</div>
+
 ---
 
 ## 4. Frequency Context: Spectrogram & Spectral Power (`Ctrl+T`)
@@ -181,6 +190,15 @@ EPG waveforms have characteristic frequency signatures (for example, phloem sali
      * **Solid curve + peak dot:** Mean spectral power across the visible window, highlighting the dominant peak frequency (`>= 0.4 Hz`).
      * **Dashed curve:** Instantaneous spectral power slice at the current pinned cursor position.
    * **Controls:** Set **Max freq** (`15 Hz`, `25 Hz`, `50 Hz`, or `Nyquist`), toggle **Follow view** to live-update as you scroll/zoom, and check **Spectrogram** inside the popup to display an interactive 2D spectrogram below the line graph (clicking inside it moves the main cursor).
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/spectral_power_dark.jpg">
+    <source media="(prefers-color-scheme: light)" srcset="images/spectral_power_light.jpg">
+    <img alt="EPG Studio Spectral Power popup showing dominant frequency peak and synchronized 2D spectrogram" src="images/spectral_power_dark.jpg" width="720">
+  </picture>
+  <p><em>Spectral Power popup (<code>Ctrl+T</code>) with dominant peak marker (4.49 Hz) and collapsible 2D spectrogram.</em></p>
+</div>
 
 ---
 
@@ -331,6 +349,15 @@ Open **`Analysis -> Feeding Variables…`** (`Ctrl+Shift+F`) to quantify feeding
   * **Copy Table:** Copies the active view as tab-separated text for Excel/R/Python.
   * **Export CSV…:** Writes UTF-8-SIG `.csv` matching the active view.
   * **Export XLSX…:** Writes a multi-sheet Excel workbook containing **`Results`**, **`Variable_Definitions`** (full metadata & formulas), and **`Run_Info`** (configuration, timestamps, warnings, and citations).
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/feeding_variables_dark.jpg">
+    <source media="(prefers-color-scheme: light)" srcset="images/feeding_variables_light.jpg">
+    <img alt="EPG Studio Aphid Feeding Variables dialog showing computed NPAC-EPGv v1.1 variables and export options" src="images/feeding_variables_dark.jpg" width="720">
+  </picture>
+  <p><em>Aphid Feeding Variables dialog (<code>Ctrl+Shift+F</code>) computing all 126 variables with Long/Wide views and CSV/XLSX export.</em></p>
+</div>
 
 ---
 

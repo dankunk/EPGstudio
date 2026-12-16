@@ -16,7 +16,7 @@ from PyQt6.QtCore import QSettings, Qt
 from PyQt6.QtWidgets import QApplication
 
 from epg_studio import theme
-from epg_studio.app import EPGStudio
+from epg_studio.app import EPGStudio, load_app_icon
 from epg_studio.dataset_dialog import DatasetReportDialog
 from epg_studio.epg_io import AnnotationPoint, DiscoveryReport
 from epg_studio.evaluation import EvaluationDialog
@@ -103,6 +103,9 @@ class TestEPGStudioUI(unittest.TestCase):
         self.app.processEvents()
 
     def test_startup_hides_unused_comparison_columns_and_no_clip(self):
+        # App and window icon loaded cleanly
+        self.assertFalse(load_app_icon().isNull())
+        self.assertFalse(self.win.windowIcon().isNull())
         # On startup with empty manual & pred tracks, Pred (4) and delta-t (5) are hidden
         self.assertTrue(self.win.table.isColumnHidden(4))
         self.assertTrue(self.win.table.isColumnHidden(5))

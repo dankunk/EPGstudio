@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#213044"/>
+      <stop offset="100%" stop-color="#0f151d"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#587ea6"/>
+      <stop offset="100%" stop-color="#27384b"/>
+    </linearGradient>
+    <linearGradient id="trace" x1="28" y1="0" x2="228" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a3bbd4"/>
+      <stop offset="22%" stop-color="#88CCEE"/>
+      <stop offset="48%" stop-color="#E0A3D6"/>
+      <stop offset="76%" stop-color="#44AA99"/>
+      <stop offset="100%" stop-color="#EDD570"/>
+    </linearGradient>
+    <filter id="glow" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="2.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded-square app badge -->
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#bg)" stroke="url(#rim)" stroke-width="5"/>
+
+  <!-- Subtle oscilloscope grid -->
+  <g stroke="#4fa3e0" stroke-opacity="0.11" stroke-width="2">
+    <line x1="28" y1="76" x2="228" y2="76"/>
+    <line x1="28" y1="128" x2="228" y2="128"/>
+    <line x1="28" y1="180" x2="228" y2="180"/>
+    <line x1="76" y1="28" x2="76" y2="228"/>
+    <line x1="128" y1="28" x2="128" y2="228"/>
+    <line x1="180" y1="28" x2="180" y2="228"/>
+  </g>
+
+  <!-- Stylized EPG waveform trace matching authentic steep pd with subtle floor texture -->
+  <path
+    d="M 30 96 L 52 96 L 63 80 L 75 102 L 87 88 L 91 92 L 93 180 L 106 187 L 118 181 L 130 188 L 143 182 L 154 180 L 156 90 L 164 82 L 176 108 L 190 74 L 204 110 L 218 84 L 226 90"
+    fill="none"
+    stroke="url(#trace)"
+    stroke-width="13"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    filter="url(#glow)"
+  />
+
+  <!-- Crisp accent dot at trace tip -->
+  <circle cx="226" cy="90" r="7" fill="#F5E284"/>
+</svg>

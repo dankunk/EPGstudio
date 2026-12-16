@@ -12,7 +12,7 @@ import numpy as np
 import torch  # Import torch before PyQt6 on Windows to avoid DLL loader conflicts
 import pyqtgraph as pg
 from PyQt6.QtCore import QEvent, QObject, QSettings, Qt, QTimer, pyqtSlot
-from PyQt6.QtGui import QAction, QActionGroup, QGuiApplication, QKeySequence
+from PyQt6.QtGui import QAction, QActionGroup, QGuiApplication, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
@@ -77,6 +77,18 @@ from .widgets import (
 from .workers import TaskWorker
 
 APP_NAME = "EPG Studio"
+APP_USER_MODEL_ID = "NalamLab.EPGStudio"
+_ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+
+
+def load_app_icon() -> QIcon:
+    """Load the multi-resolution EPG Studio window/taskbar icon."""
+    icon = QIcon()
+    for fname in ("epg_studio.ico", "epg_studio.png"):
+        p = os.path.join(_ASSETS_DIR, fname)
+        if os.path.isfile(p):
+            icon.addFile(p)
+    return icon
 # Fixed time windows (seconds) offered in the toolbar; None = whole recording
 X_WINDOWS = [
     (5, "5 s"),
@@ -192,6 +204,9 @@ class EPGStudio(QMainWindow):
         self.workflow_ctrl = WorkflowController(self)
 
         self.setWindowTitle(APP_NAME)
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
         self._build_central()
         self._build_dock()
         self._build_toolbar()
@@ -1401,17 +1416,22 @@ class EPGStudio(QMainWindow):
         QMessageBox.information(self, "Keyboard shortcuts", html)
 
     def show_about(self):
-        QMessageBox.about(
-            self,
-            f"About {APP_NAME}",
+        box = QMessageBox(self)
+        box.setWindowTitle(f"About {APP_NAME}")
+        icon = load_app_icon()
+        if not icon.isNull():
+            box.setIconPixmap(icon.pixmap(64, 64))
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(
             f"<h3>{APP_NAME} v{__version__} (Alpha)</h3>"
             "<p>PyQt6 / PyQtGraph desktop application and PyTorch pipeline for annotating, "
             "training, evaluating, predicting, and quantifying Electrical Penetration Graph (EPG) recordings.</p>"
             "<p><b>Alpha notice:</b> Pre-1.0 release. Always back up raw recordings and <code>.ANA</code> "
             "annotations, work on copies, and review AI predictions manually before analysis.</p>"
             "<p>Released under the MIT License · Copyright (c) 2026 Daniel Kunk<br>"
-            "<a href='https://github.com/dankunk/EPGstudio'>https://github.com/dankunk/EPGstudio</a></p>",
+            "<a href='https://github.com/dankunk/EPGstudio'>https://github.com/dankunk/EPGstudio</a></p>"
         )
+        box.exec()
 
     # ------------------------------------------------------------------ theme & spectrogram popup
     def toggle_spectrogram_power(self):
@@ -1859,10 +1879,20 @@ class EPGStudio(QMainWindow):
 
 
 def main():
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+        except Exception:
+            pass
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("NalamLab")
+    app_icon = load_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
     saved_theme = str(QSettings("NalamLab", "EPGStudio").value("theme", "dark") or "dark")
     theme.apply_theme(app, saved_theme)
     win = EPGStudio()
