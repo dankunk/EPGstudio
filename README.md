@@ -141,7 +141,7 @@ If you use EPG Studio in your research or derivative tools, please cite this Git
 
 ```bibtex
 @misc{kunk2026epgstudio,
-  author       = {Kunk, Daniel},
+  author       = {Kunk, Daniel and Nalam, Vamsi},
   title        = {{EPG Studio}: Desktop Annotation, Deep-Learning Waveform Segmentation, and Feeding-Variable Analysis for Electrical Penetration Graph (EPG) Recordings},
   year         = {2026},
   version      = {v0.2.5-alpha},
@@ -157,7 +157,7 @@ When reporting calculated feeding variables or DiscoEPG baselines, please also c
 
 ## License & Attribution
 
-EPG Studio is open-source software released under the **[MIT License](LICENSE)** (`Copyright (c) 2026 Daniel Kunk`). You are free to use, modify, and distribute this software for academic or commercial purposes provided the copyright and license notice are preserved. If you use EPG Studio in published research or derivative tools, please credit **Daniel Kunk / EPG Studio** along with the foundational EPG references below when reporting feeding variables or DiscoEPG baselines.
+EPG Studio is open-source software released under the **[MIT License](LICENSE)** (`Copyright (c) 2026 Daniel Kunk`). You are free to use, modify, and distribute this software for academic or commercial purposes provided the copyright and license notice are preserved. If you use EPG Studio in published research or derivative tools, please credit **Daniel Kunk & Vamsi Nalam / EPG Studio** along with the foundational EPG references below when reporting feeding variables or DiscoEPG baselines.
 
 * **DiscoEPG (`src/epg_studio/disco.py`, `src/epg_studio/feeding_vars.py`):** Adapted from [HySonLab/ML4Insects](https://github.com/HySonLab/ML4Insects) (`Copyright (c) 2024 HySonLab`, **MIT License**; Dinh et al. 2025, *PLOS ONE* 20(4): e0319484; Quang Dinh et al. 2026, *Smart Agricultural Technology* 13: 101874) with documented bugfixes for `EarlyStopper`, `train_validation_test_split`, `ResNet`, `CNN2D`, and feeding-variable calculations.
 * **NPAC-EPGv v1.1 (`src/epg_studio/feeding_vars.py`):** Aphid feeding-variable equations and definitions adapted under the **Creative Commons Attribution 4.0 International License (CC BY 4.0)** ([creativecommons.org/licenses/by/4.0](https://creativecommons.org/licenses/by/4.0/)) from Garzo, E., Álvarez, A. J., Moreno, A., Walker, G. P., Tjallingii, W. F., & Fereres, A. (2024), *Novel program for automatic calculation of EPG variables*, *Journal of Insect Science*, 24(3): 28 (`DOI: 10.1093/jisesa/ieae063`, Workbook v1.1, 2025).

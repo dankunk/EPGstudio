@@ -6,7 +6,8 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
-    { name = "Daniel Kunk", email = "daniel.kunk@colostate.edu" }
+    { name = "Daniel Kunk", email = "daniel.kunk@colostate.edu" },
+    { name = "Vamsi Nalam" },
 ]
 requires-python = ">=3.13"
 classifiers = [
