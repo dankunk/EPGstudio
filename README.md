@@ -1,6 +1,4 @@
-<img src="src/epg_studio/assets/epg_studio.svg" width="144" align="left" hspace="16" alt="EPG Studio Logo">
-
-# EPG Studio
+<h1><img src="src/epg_studio/assets/epg_studio.svg" width="120" align="absmiddle" alt="EPG Studio Logo">&nbsp;&nbsp;EPG Studio</h1>
 
 **Desktop annotation, deep-learning waveform segmentation, and feeding-variable analysis for Electrical Penetration Graph (EPG) recordings.**
 
@@ -11,12 +9,9 @@
 ![PyQt6 | PyTorch](https://img.shields.io/badge/stack-PyQt6%20%7C%20PyTorch-EE4C2C?logo=pytorch&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-44AA99)](LICENSE)
 
-<br clear="left"/>
-
----
-
 > [!WARNING]
 > **Pre-1.0 Alpha Release (`v0.2.5`) — Back Up Your Data First**
+>
 > EPG Studio is currently below `1.0.0` and is an active **alpha release**. Before using EPG Studio on important experiments:
 > 1. **Back up your raw recordings and `.ANA` files** and work on **copies of your data** first before using it for mission-critical workflows.
 > 2. **Verify all AI predictions and calculated feeding variables manually**—always review predictions in the annotation editor before exporting statistics or publishing results.
