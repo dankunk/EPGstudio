@@ -1,8 +1,8 @@
-# EPG Studio User Guide (`v0.2.5` Alpha)
+# EPG Studio User Guide (`v0.2.6` Alpha)
 
 > [!WARNING]
 > **Alpha Software & Data Safety**
-> EPG Studio is currently below `1.0.0` (`v0.2.5`, pre-1.0 alpha). Before working with important experimental recordings:
+> EPG Studio is currently below `1.0.0` (`v0.2.6`, pre-1.0 alpha). Before working with important experimental recordings:
 > * **Keep an external backup** of all raw recordings (`.D0x`/`.A0x`/`.csv`) and `.ANA` annotation files.
 > * **Test on copies of your data first** before using EPG Studio in mission-critical workflows.
 > * **Always review AI predictions manually** before computing feeding variables or publishing results. EPG Studio deliberately excludes unreviewed `*_pred.ANA` files from the Feeding Variables dialog for this reason.
@@ -75,12 +75,16 @@ EPG Studio treats original recording directories and files strictly as **read-on
 ### 2.1 Signal File Formats
 | Format | Extensions | Details |
 | :--- | :--- | :--- |
-| **Stylet+ Binary** | `.D01`, `.D02`, …, `.D24` (case-insensitive) | 3 text header lines followed by little-endian `float32` samples. Sampling rate is auto-detected from `smpl.frq=...` in the header (dot or comma decimals supported; defaults to `100.0 Hz`). |
-| **Stylet+ ASCII** | `.A01`, `.A02`, …, `.A24` | Semicolon-delimited (`time;voltage`, dot or comma decimals). Sampling rate is estimated from the first two timestamps (`1 / dt`). When both `.D0x` and `.A0x` exist for the same recording, `.D0x` is preferred. |
+| **Stylet+ Binary** | `.D01`, `.D02`, …, `.D30`, … (any hour number, case-insensitive) | 3 text header lines followed by little-endian `float32` samples. Sampling rate is auto-detected from `smpl.frq=...` in the header (dot or comma decimals supported; defaults to `100.0 Hz`). |
+| **Stylet+ ASCII** | `.A01`, `.A02`, …, `.A30`, … (any hour number, case-insensitive) | Semicolon-delimited (`time;voltage`, dot or comma decimals). Sampling rate is estimated from the first two timestamps (`1 / dt`). When both `.D0x` and `.A0x` exist for the same recording, `.D0x` is preferred. |
 | **Numeric Text** | `.csv`, `.txt`, `.asc`, `.dat` | Auto-detected delimiter (`#` comments ignored). Uses column 2 (`time, voltage`) if 2+ columns exist, otherwise column 1 (`voltage`). Stylet+ session logs (`*_log.txt`, `* log.txt`) and non-numeric text files are automatically skipped. |
 
-* **Hourly sequences:** Files sharing the same base name with `.D01`, `.D02`, … (or `.A01`, `.A02`, …) are grouped into one multi-hour recording ordered numerically by hour (`Hour 1` starts at `0 s`, `Hour 2` at `3600 s`, etc.).
+* **Hourly sequences (no hour cap):** Files sharing the same base name with `.D01`, `.D02`, … (or `.A01`, `.A02`, …) are grouped into one multi-hour recording ordered numerically by hour—EPG Studio loads **every** detected hourly file with no arbitrary 8-hour or 24-hour cap (4 h, 8 h, 12 h, 30 h+, etc. are all supported).
 * **Sampling rate requirement for AI models:** Both `EPGContextSegmenter` and `DiscoEPG` expect **100 Hz** signals. You can override the active trace's sampling rate under `Options -> Sampling rate…`.
+
+> [!NOTE]
+> **Why an 8-hour Stylet+ recording can show "9 hourly files · 8.00 h":**
+> Stylet+ starts a new hourly file every **360,000 samples** (1.00 h at nominal 100.00 Hz). When the hardware sampling clock runs slightly above 100 Hz (for example `100.06 Hz`), an 8.00-hour recording (`28,800 s`) produces slightly more than `8 × 360,000` samples, so Stylet+ spills the extra ~15–20 seconds into a tiny trailing 9th file (e.g., `.D09`, only a few KB on disk). EPG Studio still loads all 9 files, and their true combined duration is `8.00 h`. To verify each file's exact length, **hover over the status bar** for a per-file sample and duration breakdown, or uncheck **`Options -> Stitch hourly files into one trace`** and step to the last hour (e.g. `Hour 9/9`) to inspect that trailing file directly.
 
 ### 2.2 Annotation Format (`.ANA`)
 Stylet+ `.ANA` files are tab-separated rows of:
@@ -105,10 +109,10 @@ Stylet+ `.ANA` files are tab-separated rows of:
 | `8` | `pd` | `8` | Potential drop | `pd` |
 | `9` | `pd-II2` | `9` | pd subphase II-2 | `continue` (merged into preceding `pd`) |
 | `10` | `pd-II3` | `F10` | pd subphase II-3 | `continue` (merged into preceding `pd`) |
-| `11` | `D` | *(none)* | Waveform D | `continue` |
-| `12` / `99` | `End` | — | Recording end marker | Marks end of labelled signal |
+| `11` | `D` | *(none)* | Psyllid waveform D | `ignore` (not used for training) |
+| `12` | `End` | `F12` | End of recording (Stylet+ code `12` by default; configurable to `99` in settings) | `ignore` (marks end of labelled signal) |
 
-All waveform codes, names, descriptions, colors, keys, buttons, and `train_as` mappings (`NP`/`C`/`E1`/`E2`/`F`/`G`/`pd`, `continue`, or `ignore`) can be customized in **`Options -> Waveforms, keys and colours…` (`Ctrl+,`)**.
+**Full Waveform Customization:** In **`Options -> Waveforms, keys and colours…` (`Ctrl+,`)**, you can freely rename any waveform to whatever you want, change its description, pick custom colors, reassign keyboard shortcuts, toggle which buttons appear in the Annotate grid, add new custom codes, or change the End-of-recording code from `12` to `99` (and map custom codes to `NP`/`C`/`E1`/`E2`/`F`/`G`/`pd`, `continue`, or `ignore` for model training).
 
 ### 2.3 Expected Folder Layouts & Automatic `.ANA` Pairing
 EPG Studio pairs a recording (e.g., `trial1-ch1.D01`…`.D08`) with its `.ANA` file by matching the base filename (case-insensitive; exact match first, then ignoring trailing underscores like `trial1-ch1_.ANA`). Files ending in `_pred.ANA` are **always ignored** during ground-truth pairing.
@@ -162,7 +166,7 @@ dataset/
   * `Scroll Wheel`: Zoom time (X-axis) in/out centered on your cursor.
   * `Shift + Wheel`: Pan voltage (Y-axis) up/down.
   * `Ctrl + Wheel`: Zoom voltage (Y-axis) in/out.
-* **Scrollbars & Nav Bar:** Drag the horizontal or vertical scrollbars next to the trace, or use the bottom control bar for step panning (`«` `‹` `›` `»`), X-zoom (`−` `+` `Full`), Voltage adjustments (`↑` `↓` `Y+` `Y−`, `±V` spinbox, `Fit Y`), and jumping between markers (`‹ M` / `M ›`).
+* **Scrollbars & Nav Bar:** Drag the horizontal or vertical scrollbars next to the trace, or use the bottom control bar for step panning (`«` `‹` `›` `»`), X-zoom (`−` `+`), Voltage adjustments (`↑` `↓` `Y+` `Y−`, `±V` spinbox, `Fit Y`), and jumping between markers (`‹ M` / `M ›`). To view the entire recording at once, select **Whole recording** in the top toolbar's **Window** dropdown.
 * **Window Presets & Snap (`W`):** Choose a preset window width (`5 s` up to `1 h` or `Whole recording`) in the top toolbar's **Window** dropdown. Press **`W`** (or click **Snap**) anytime to snap back to that window width anchored on your cursor.
 * **Fit Voltage (`F`):** Press **`F`** to auto-fit the Y-axis to the visible signal (`0.5–99.5%` percentile range).
 * **Layout & Theme:** Switch between **Dark mode** and **Light mode** on the toolbar (`View -> Theme`), resize or undock the **Workflow** pane, or restore defaults via **`View -> Reset layout`**.
@@ -207,7 +211,11 @@ EPG waveforms have characteristic frequency signatures (for example, phloem sali
 ### Placing & Editing Markers
 * **Place Pinned Cursor:** **Left-click** anywhere on the main trace to place the pinned vertical cursor (the dashed line tracks live hover position).
 * **Insert Mode (`Options`):** Choose between **Insert markers at click cursor** (default, best for careful placement) or **Insert markers at mouse position** (rapid hover-keying).
-* **Insert a Waveform:** Press the waveform's hotkey (`1`–`9`, `F10`) or click its colored button in the **Annotate** tab. Pressing a key within `0.05 s` of an existing marker updates that marker's code; consecutive identical codes are merged automatically.
+* **Insert a Waveform:** Press the waveform's hotkey (`1`–`9`, `F10`) or click its colored button in the **Annotate** tab's unified `4×3` grid. Pressing a key within `0.05 s` of an existing marker updates that marker's code; consecutive identical codes are merged automatically.
+* **Mark End of Recording (`F12 End` & `⇥ Trace end`):**
+  * Press **`F12`** or click **`F12 End`** in the Annotate grid (or **`Edit -> Mark end of recording`**) to place the end-of-recording marker (default code `12`, customizable to `99`—along with its name, color, and shortcut—in `Options -> Waveforms, keys and colours…`) at the cursor/hover position.
+  * Click **`⇥ Trace end`** (or **`Edit -> Mark end at end of trace`**) to place the end marker directly at the end of the currently loaded trace. Note that when **`Options -> Stitch hourly files into one trace`** is **turned off** (viewing one hour file at a time), **`⇥ Trace end`** places the end marker at the end of the **currently selected hour** (e.g., the end of Hour 8 in a 12-hour recording), which is handy when you intentionally want to annotate only the first *N* hours of a longer recording.
+  * End markers appear directly on the plot and in the Manual table; you can drag them, double-click their `Wave` cell (`12` ↔ `99`) or `Start (s)` cell, right-click to switch code / move to trace end / delete, and undo/redo with `Ctrl+Z` / `Ctrl+Y`. Saving respects your explicit end-marker timestamp and code.
 * **Drag-and-Drop Markers:** Hover over any manual marker line until the horizontal resize cursor (`↔`) appears, then **left-drag** it left or right. Movement is smoothly constrained between neighboring markers so bouts stay ordered.
 * **Right-Click Context Menu:** Right-click a marker on the plot or a row in the Manual table to change its waveform code or delete it.
 * **Table Inline Editing:** Double-click the **Wave** cell (dropdown) or **Start (s)** cell in the Manual table to edit a row directly. Clicking any row centers the plot on that transition.
@@ -367,6 +375,7 @@ Open **`Analysis -> Feeding Variables…`** (`Ctrl+Shift+F`) to quantify feeding
 | :--- | :--- |
 | **Place Pinned Cursor** | Left-click on main trace |
 | **Insert Waveform Marker** | `1`–`9`, `F10` (customizable via `Ctrl+,`) |
+| **Mark End of Recording (`12` / `99`)** | `F12` (or `⇥ Trace end` button; customizable via `Ctrl+,`) |
 | **Drag Marker Boundary** | Left-drag manual marker line (`↔` cursor) |
 | **Edit / Re-label Marker** | Right-click marker or table row; or double-click `Wave` / `Start (s)` in Manual table |
 | **Delete Selected Marker** | `Del` or `Backspace` |

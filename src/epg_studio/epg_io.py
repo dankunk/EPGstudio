@@ -75,7 +75,8 @@ DEFAULT_WAVEFORMS: Tuple[WaveformDef, ...] = (
     WaveformDef(8, "pd", "Potential drop", "#E0A3D6", "8", True, "pd"),
     WaveformDef(9, "pd-II2", "pd subphase II-2", "#B48BEA", "9", True, TRAIN_CONTINUE),
     WaveformDef(10, "pd-II3", "pd subphase II-3", "#8C77E0", "F10", True, TRAIN_CONTINUE),
-    WaveformDef(11, "D", "Waveform D", "#D9A066", "", False, TRAIN_CONTINUE),
+    WaveformDef(11, "D", "Psyllid waveform D", "#D9A066", "", False, TRAIN_IGNORE),
+    WaveformDef(12, "End", "End of recording", "#D9665B", "F12", True, TRAIN_IGNORE),
 )
 
 # Extra colours offered for user-defined waveforms (Tol "light" + "vibrant").
@@ -85,14 +86,33 @@ EXTRA_COLORS: Tuple[str, ...] = ("#EE8866", "#EEDD88", "#FFAABB", "#99DDFF", "#B
 _REGISTRY: Dict[int, WaveformDef] = {w.code: w for w in DEFAULT_WAVEFORMS}
 
 
-def waveforms() -> List[WaveformDef]:
+def waveforms(include_end: bool = True) -> List[WaveformDef]:
     """User-annotatable waveforms, sorted by code."""
-    return [_REGISTRY[c] for c in sorted(_REGISTRY)]
+    return [_REGISTRY[c] for c in sorted(_REGISTRY) if include_end or c not in END_CODES]
+
+
+def end_waveform() -> WaveformDef:
+    """Return the configured end-of-recording waveform definition (default code 12, F12)."""
+    for c in sorted(_REGISTRY):
+        if c in END_CODES:
+            return _REGISTRY[c]
+    return WaveformDef(12, "End", "End of recording", "#D9665B", "F12", True, TRAIN_IGNORE)
+
+
+def default_end_code() -> int:
+    """Default end-of-recording code from the waveform registry (12 unless changed to 99)."""
+    return int(end_waveform().code)
 
 
 def set_waveforms(defs: Sequence[WaveformDef]) -> None:
     global _REGISTRY
-    _REGISTRY = {int(w.code): w for w in defs if int(w.code) not in END_CODES}
+    reg: Dict[int, WaveformDef] = {}
+    for w in defs:
+        c = int(w.code)
+        if c in END_CODES and w.train_as != TRAIN_IGNORE:
+            w = WaveformDef(**{**asdict(w), "train_as": TRAIN_IGNORE})
+        reg[c] = w
+    _REGISTRY = reg
 
 
 def default_waveforms() -> List[WaveformDef]:
@@ -104,17 +124,23 @@ def get_waveform(code: int) -> Optional[WaveformDef]:
 
 
 def waveform_name(code: int) -> str:
-    if int(code) in END_CODES:
-        return "End"
-    w = _REGISTRY.get(int(code))
-    return w.name if w else f"#{code}"
+    c = int(code)
+    w = _REGISTRY.get(c)
+    if w is not None:
+        return w.name
+    if c in END_CODES:
+        return end_waveform().name
+    return f"#{c}"
 
 
 def waveform_color(code: int) -> str:
-    if int(code) in END_CODES:
-        return "#FFFFFF"
-    w = _REGISTRY.get(int(code))
-    return w.color if w else "#BDBDBD"
+    c = int(code)
+    w = _REGISTRY.get(c)
+    if w is not None:
+        return w.color
+    if c in END_CODES:
+        return end_waveform().color
+    return "#BDBDBD"
 
 
 def get_class_colors() -> Tuple[str, ...]:
@@ -288,6 +314,14 @@ def merge_consecutive(points: Sequence[AnnotationPoint]) -> List[AnnotationPoint
 
 _HOUR_EXT = re.compile(r"^\.([DdAa])(\d+)$")
 SIGNAL_EXTS = (".csv", ".txt", ".asc", ".dat")
+
+
+def signal_file_dialog_filter() -> str:
+    """Qt file-dialog filter matching any numbered Stylet+ hour file (.D01, .D30, .A01, ...)
+    plus numeric text signal files, without hardcoding an upper hour limit."""
+    hour_globs = " ".join(f"*.{p}{d}*" for p in ("D", "d", "A", "a") for d in range(10))
+    text_globs = " ".join(f"*{ext}" for ext in SIGNAL_EXTS)
+    return f"EPG recordings ({hour_globs} {text_globs});;All files (*)"
 
 
 def is_signal_file(fname: str) -> bool:

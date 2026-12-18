@@ -20,7 +20,7 @@ SHIPPED_MODEL = REPO_ROOT / "models" / "261201_010808.segmenter.MasterModelv2.n=
 def _write_dummy_d01(path: Path, n_samples: int = 400, fs: float = 100.0) -> None:
     header = (
         f"Stylet+ binary\n"
-        f"smpl.frq = {fs:.1f}\n"
+        f"smpl.frq = {fs:g}\n"
         f"ch = 1\n"
     ).encode("latin-1")
     samples = np.sin(np.linspace(0.0, 20.0, n_samples)).astype("<f4")
@@ -85,6 +85,54 @@ class TestEpgIO(unittest.TestCase):
         bad = [epg_io.AnnotationPoint(5, 0.0), epg_io.AnnotationPoint(12, 5.0)]
         viols = epg_io.check_rules(bad)
         self.assertGreaterEqual(len(viols), 2)
+
+    def test_hourly_sequence_loads_all_hours_without_cap(self):
+        import fnmatch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 30 hourly files (.D01 .. .D30) must all be detected and concatenated
+            for h in range(1, 31):
+                _write_dummy_d01(root / f"longrec.D{h:02d}", n_samples=200, fs=100.06)
+            paths, idx = epg_io.hourly_sequence(str(root / "longrec.D01"))
+            self.assertEqual(len(paths), 30)
+            self.assertEqual(idx, 0)
+            self.assertEqual([epg_io.hour_number(p) for p in paths], list(range(1, 31)))
+            self.assertAlmostEqual(epg_io.read_recording_fs(paths), 100.06, places=2)
+            v = epg_io.read_signal_files(paths)
+            self.assertEqual(len(v), 6000)
+
+        # Generic file dialog filter matches arbitrary hour numbers without matching .ANA / .acq
+        flt = epg_io.signal_file_dialog_filter()
+        globs = flt.split("(")[1].split(")")[0].split()
+        for fname in ("rec.D01", "rec.D09", "rec.D30", "rec.D100", "rec.A30", "rec.csv"):
+            self.assertTrue(any(fnmatch.fnmatch(fname, g) for g in globs), f"{fname} should match filter")
+        for fname in ("rec.ANA", "rec.acq", "notes.docx"):
+            self.assertFalse(any(fnmatch.fnmatch(fname, g) for g in globs), f"{fname} should not match filter")
+
+    def test_default_waveforms_d_and_end_configuration(self):
+        orig = epg_io.waveforms()
+        try:
+            epg_io.set_waveforms(epg_io.default_waveforms())
+            w_d = epg_io.get_waveform(11)
+            self.assertIsNotNone(w_d)
+            self.assertIn("psyllid", w_d.desc.lower())
+            self.assertEqual(w_d.train_as, epg_io.TRAIN_IGNORE)
+
+            w_end = epg_io.get_waveform(12)
+            self.assertIsNotNone(w_end)
+            self.assertEqual(w_end.name, "End")
+            self.assertEqual(w_end.key, "F12")
+            self.assertTrue(w_end.button)
+            self.assertEqual(w_end.train_as, epg_io.TRAIN_IGNORE)
+            self.assertEqual(epg_io.default_end_code(), 12)
+
+            # Changing End code to 99 updates default_end_code()
+            custom = [epg_io.WaveformDef(**{**w.to_dict(), "code": 99}) if w.code == 12 else w for w in epg_io.default_waveforms()]
+            epg_io.set_waveforms(custom)
+            self.assertEqual(epg_io.default_end_code(), 99)
+            self.assertEqual(epg_io.end_waveform().code, 99)
+        finally:
+            epg_io.set_waveforms(orig)
 
 
 class TestDatasetSelection(unittest.TestCase):

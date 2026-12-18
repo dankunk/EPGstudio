@@ -1,6 +1,6 @@
 [project]
 name = "epg-studio"
-version = "0.2.5"
+version = "0.2.6"
 description = "High-performance EPG annotation suite and AI segmentation pipeline"
 readme = "README.md"
 license = "MIT"

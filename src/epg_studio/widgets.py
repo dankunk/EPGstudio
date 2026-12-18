@@ -212,6 +212,9 @@ class MarkerLayer(_ViewLayer):
         tr = p.transform()
         top = tr.map(QPointF(r.left(), r.top())).y()
         bot = tr.map(QPointF(r.left(), r.bottom())).y()
+        left_px = tr.map(QPointF(r.left(), 0.0)).x()
+        right_px = tr.map(QPointF(r.right(), 0.0)).x()
+        x_lo_px, x_hi_px = min(left_px, right_px), max(left_px, right_px)
         y_lo, y_hi = min(top, bot), max(top, bot)
         p.save()
         p.resetTransform()
@@ -222,6 +225,7 @@ class MarkerLayer(_ViewLayer):
         last_tag_x = -1e9
         for i in range(i0, i1):
             code = self.codes[i]
+            is_end = code in END_CODES
             x = tr.map(QPointF(self.times[i], 0.0)).x()
             col = QColor(waveform_color(code))
             emph = i == self.selected or i == self.hover or i == self._drag
@@ -229,23 +233,26 @@ class MarkerLayer(_ViewLayer):
             pen = QPen(emph_col if emph else col, 2.0 if (emph or self.editable) else 1.0)
             if not self.editable:
                 pen.setStyle(Qt.PenStyle.DashLine)
+            elif is_end:
+                pen.setStyle(Qt.PenStyle.DashDotLine)
             p.setPen(pen)
             p.drawLine(QPointF(x, y_lo), QPointF(x, y_hi))
-            if draw_tags and (x - last_tag_x > 18 or emph):
-                text = self.prefix + waveform_name(code)
+            if draw_tags and (x - last_tag_x > 18 or emph or is_end):
+                text = f"{self.prefix}{waveform_name(code)} ({code})" if is_end else (self.prefix + waveform_name(code))
                 w = fm.horizontalAdvance(text) + 8
                 h = fm.height() + 2
                 y = y_lo + 4 if self.tag_at_top else y_hi - h - 4
-                rect = QRectF(x + 1, y, w, h)
+                tx = x - w - 1 if (x + 1 + w > x_hi_px and x - w - 1 >= x_lo_px) else (x + 1)
+                rect = QRectF(tx, y, w, h)
                 fill = QColor(col)
                 if not self.editable:
                     fill.setAlpha(190)
                 p.setPen(QPen(emph_col if emph else QColor(0, 0, 0, 160), 1))
                 p.setBrush(QBrush(fill))
                 p.drawRoundedRect(rect, 3, 3)
-                p.setPen(QColor("#101010"))
+                p.setPen(QColor("#101010") if col.lightness() > 140 else QColor("#ffffff"))
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
-                last_tag_x = x + w
+                last_tag_x = max(last_tag_x, tx + w)
         p.restore()
 
     # ---- interaction (editable layers only) ----
@@ -296,8 +303,11 @@ class MarkerLayer(_ViewLayer):
                 return
             self._drag = j
             self.selected = j
-            lo = max(self.times[j - 1] + 0.01 if j > 0 else -np.inf, self._min_t)
-            hi = min(self.times[j + 1] - 0.01 if j + 1 < len(self.times) else np.inf, self._max_t)
+            is_end = self.codes[j] in END_CODES
+            min_bound = (self._min_t + 0.01) if (is_end and math.isfinite(self._min_t)) else self._min_t
+            max_bound = self._max_t if is_end else ((self._max_t - 0.01) if math.isfinite(self._max_t) else self._max_t)
+            lo = max(self.times[j - 1] + 0.01 if j > 0 else -np.inf, min_bound)
+            hi = min(self.times[j + 1] - 0.01 if j + 1 < len(self.times) else np.inf, max_bound)
             if lo > hi:
                 cur = float(self.times[j])
                 lo = cur
@@ -394,8 +404,7 @@ class AnnotationTableModel(QAbstractTableModel):
 
     def flags(self, index):
         f = super().flags(index)
-        if (self.kind == "manual" and index.isValid() and index.column() in (1, 2)
-                and not self.points[index.row()].is_end):
+        if self.kind == "manual" and index.isValid() and index.column() in (1, 2):
             f |= Qt.ItemFlag.ItemIsEditable
         return f
 
@@ -440,6 +449,8 @@ class AnnotationTableModel(QAbstractTableModel):
             if c == 6 and r in self.issues:
                 return QBrush(QColor(theme.WARNING))
         if role == Qt.ItemDataRole.ForegroundRole and c in (1, 4, 6):
+            if c == 1 and QColor(waveform_color(p.code)).lightness() <= 140:
+                return QBrush(QColor("#ffffff"))
             return QBrush(QColor("#101010"))
         if role == Qt.ItemDataRole.FontRole and c == 2 and self.kind == "manual":
             f = QFont()
@@ -448,7 +459,7 @@ class AnnotationTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ToolTipRole:
             if r in self.issues:
                 return "\n".join(self.issues[r])
-            if self.kind == "manual" and c in (1, 2) and not p.is_end:
+            if self.kind == "manual" and c in (1, 2):
                 return "Double-click to edit"
         if role == Qt.ItemDataRole.TextAlignmentRole and c in (0, 2, 3, 5, 6):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter) if c in (2, 3, 5) else int(Qt.AlignmentFlag.AlignCenter)
@@ -599,8 +610,13 @@ class WaveformDelegate(QStyledItemDelegate):
     def createEditor(self, parent, option, index):
         from .epg_io import waveforms
         cb = QComboBox(parent)
-        for w in waveforms():
-            cb.addItem(f"{w.name}  ({w.code})", w.code)
+        cur = index.data(Qt.ItemDataRole.EditRole)
+        if cur in END_CODES:
+            cb.addItem(f"{waveform_name(12)}  (12)", 12)
+            cb.addItem(f"{waveform_name(99)}  (99)", 99)
+        else:
+            for w in waveforms(include_end=False):
+                cb.addItem(f"{w.name}  ({w.code})", w.code)
         return cb
 
     def setEditorData(self, editor, index):

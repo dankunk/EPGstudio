@@ -18,10 +18,12 @@ from .decoding import DecoderConfig
 from .epg_io import (
     AnnotationPoint,
     DiscoveryReport,
+    END_CODES,
     GUIDELINES,
     Recording,
     _ana_dirs_for,
     check_rules,
+    default_end_code,
     dense_to_points,
     discover_recordings,
     find_ana,
@@ -35,6 +37,7 @@ from .epg_io import (
     read_signal_file,
     read_signal_files,
     scan_recordings,
+    signal_file_dialog_filter,
     waveform_name,
     write_ana,
 )
@@ -181,7 +184,11 @@ class PlotViewportController(QObject):
         self._sync_xwin_buttons(lo, hi)
         self._sync_x_scroll(lo, hi)
         if win.stitch and len(win.hour_paths) > 1:
-            h = int(np.clip(((lo + hi) / 2 - win.t0) // 3600, 0, len(win.hour_paths) - 1))
+            starts = getattr(win, "hour_starts", None)
+            if starts and len(starts) == len(win.hour_paths):
+                h = int(np.clip(bisect.bisect_right(starts, (lo + hi) / 2) - 1, 0, len(win.hour_paths) - 1))
+            else:
+                h = int(np.clip(((lo + hi) / 2 - win.t0) // 3600, 0, len(win.hour_paths) - 1))
             if h != win.hour_idx:
                 win.hour_idx = h
                 win._update_hour_label()
@@ -542,6 +549,16 @@ class AnnotationController(QObject):
     def _end_time(self) -> float:
         win = self.win
         ends = [p.time_sec for p in win.manual if p.is_end]
+        body = [p.time_sec for p in win.manual if not p.is_end]
+        last_body = max(body) if body else 0.0
+        if ends:
+            return max(ends[-1], last_body)
+        signal_end = round(win.t_end, 2) if win.has_signal() else 0.0
+        return max(signal_end, last_body)
+
+    def _pred_end_time(self) -> float:
+        win = self.win
+        ends = [p.time_sec for p in win.pred if p.is_end]
         signal_end = round(win.t_end, 2) if win.has_signal() else 0.0
         return max(ends + [signal_end])
 
@@ -555,8 +572,11 @@ class AnnotationController(QObject):
             path, _ = QFileDialog.getSaveFileName(win, "Save annotation", default, "Stylet+ annotation (*.ANA)")
             if not path:
                 return False
+        ends = [p for p in win.manual if p.is_end]
+        end_code = ends[-1].code if ends else win.ana_end_code
+        win.ana_end_code = end_code
         try:
-            write_ana(path, win.manual, self._end_time(), win.ana_encoding, win.ana_end_code)
+            write_ana(path, win.manual, self._end_time(), win.ana_encoding, end_code)
         except Exception as exc:
             QMessageBox.critical(win, "Could not save", str(exc))
             return False
@@ -621,7 +641,11 @@ class AnnotationController(QObject):
         win.pred.sort(key=lambda p: p.time_sec)
         win.plot_ctrl.rebuild_time_caches()
 
-        end = self._end_time() if win.has_signal() else 0.0
+        end = self._end_time() if (win.has_signal() or win.manual) else 0.0
+        pred_end = self._pred_end_time() if (win.has_signal() or win.pred) else 0.0
+        ends = [p for p in win.manual if p.is_end]
+        if ends:
+            win.ana_end_code = ends[-1].code
         has_manual = bool(win.manual) and (len(win.manual) > 1 or bool(win.ana_path) or win.dirty)
         show_m = win.view_mode == "manual" or (win.view_mode == "compare" and (has_manual or not win.pred))
         show_p = win.view_mode in ("compare", "pred") and bool(win.pred)
@@ -629,19 +653,17 @@ class AnnotationController(QObject):
         win.manual_band.set_y_frac((0.5, 1.0) if split else (0.0, 1.0))
         win.pred_band.set_y_frac((0.0, 0.5) if split else (0.0, 1.0))
         win.manual_band.set_points(win.manual if show_m else [], end)
-        win.pred_band.set_points(win.pred if show_p else [], end)
-        visible_manual = [i for i, p in enumerate(win.manual) if not p.is_end]
+        win.pred_band.set_points(win.pred if show_p else [], pred_end)
+        visible_manual = list(range(len(win.manual)))
         win._marker_map = visible_manual if show_m else []
         win.manual_markers.set_points([win.manual[i] for i in win._marker_map])
         min_t = float(win.t0) if win.has_signal() else -np.inf
-        end_times = [p.time_sec for p in win.manual if p.is_end]
-        max_t = min(end_times) - 0.01 if end_times else np.inf
-        if win.has_signal():
-            max_t = min(max_t, float(win.t_end) - 0.01)
+        max_t = float(win.t_end) if win.has_signal() else np.inf
         win.manual_markers.set_bounds(min_t, max_t)
         win.pred_markers.set_points([p for p in win.pred if not p.is_end] if show_p else [])
-        ov_pts = win.manual if (win.view_mode != "pred" and (has_manual or not win.pred)) else win.pred
-        win.overview_band.set_points(ov_pts, end)
+        use_manual_ov = win.view_mode != "pred" and (has_manual or not win.pred)
+        ov_pts = win.manual if use_manual_ov else win.pred
+        win.overview_band.set_points(ov_pts, end if use_manual_ov else pred_end)
 
         issues = {}
         for viol in check_rules(win.manual):
@@ -655,7 +677,7 @@ class AnnotationController(QObject):
         win.table.setColumnHidden(4, not win.pred)
         win.table.setColumnHidden(5, not win.pred)
         win.table.sync_hidden_columns()
-        win.pred_model.set_data(win.pred, win.manual if len(win.manual) > 1 else [], end)
+        win.pred_model.set_data(win.pred, win.manual if len(win.manual) > 1 else [], pred_end)
         win.pred_table.setColumnHidden(4, len(win.manual) <= 1)
         win.pred_table.setColumnHidden(5, len(win.manual) <= 1)
         win.pred_table.setColumnHidden(6, True)
@@ -666,12 +688,16 @@ class AnnotationController(QObject):
 
     def _snapshot(self):
         win = self.win
-        return ([p.copy() for p in win.manual], win.ana_path)
+        return ([p.copy() for p in win.manual], win.ana_path, win.ana_end_code)
 
     def _restore(self, snap):
         win = self.win
-        pts, path = snap if isinstance(snap, tuple) else (snap, win.ana_path)
-        win.manual, win.ana_path = pts, path
+        if isinstance(snap, tuple) and len(snap) >= 3:
+            win.manual, win.ana_path, win.ana_end_code = snap[0], snap[1], snap[2]
+        elif isinstance(snap, tuple):
+            win.manual, win.ana_path = snap
+        else:
+            win.manual = snap
 
     def _push_undo(self):
         win = self.win
@@ -699,12 +725,70 @@ class AnnotationController(QObject):
         win._set_dirty(True)
         self.refresh_tracks()
 
+    def set_end_marker(self, code: Optional[int] = None, t: Optional[float] = None, at_trace_end: bool = False):
+        """Place or move the end-of-recording marker (code 12 or 99)."""
+        win = self.win
+        if not win.has_signal():
+            return
+        end_code = int(code if code is not None else win.ana_end_code)
+        if end_code not in END_CODES:
+            end_code = 12
+        sig_end = round(win.t_end, 2)
+        if at_trace_end:
+            target_t = sig_end
+        elif t is not None:
+            target_t = round(float(t), 2)
+        else:
+            target_t = round(win.cursor_t if win.insert_at_cursor else win.hover_t, 2)
+        if target_t <= win.t0:
+            win.statusBar().showMessage(
+                "Place the cursor after the start of the recording (or click '⇥ Trace end') to mark the recording end.",
+                5000,
+            )
+            return
+        target_t = min(target_t, sig_end)
+
+        body = [p for p in win.manual if not p.is_end]
+        after = [p for p in body if p.time_sec >= target_t - 1e-6]
+        if after:
+            if len(after) == len(body):
+                win.statusBar().showMessage("Place the End marker after at least one waveform marker.", 5000)
+                return
+            r = QMessageBox.question(
+                win,
+                "End recording here?",
+                f"There {'is' if len(after) == 1 else 'are'} {len(after)} manual marker{'s' if len(after) != 1 else ''} "
+                f"at or after {target_t:.2f} s.\n\n"
+                f"Placing an End ({end_code}) marker at {target_t:.2f} s will remove them (Ctrl+Z undoes). Continue?",
+            )
+            if r != QMessageBox.StandardButton.Yes:
+                return
+        keep = [p for p in body if p.time_sec < target_t - 1e-6]
+        self._push_undo()
+        win.manual = merge_consecutive(keep) + [AnnotationPoint(end_code, target_t, 0.0)]
+        win.ana_end_code = end_code
+        win._set_dirty(True)
+        self.refresh_tracks()
+        self._select_manual_at(target_t)
+        win.statusBar().showMessage(f"Marked end of recording (code {end_code}) at {target_t:.2f} s", 4000)
+
     def insert_marker(self, code: int):
         win = self.win
         if not win.has_signal():
             return
+        if int(code) in END_CODES:
+            self.set_end_marker(int(code))
+            return
         t = round(win.cursor_t if win.insert_at_cursor else win.hover_t, 2)
         if not (win.t0 <= t <= win.t_end):
+            return
+        ends = [p for p in win.manual if p.is_end]
+        if ends and t >= ends[0].time_sec - 1e-6:
+            win.statusBar().showMessage(
+                f"Cannot place a waveform at or after the End marker ({ends[0].time_sec:.2f} s) — "
+                "move or delete the End marker first.",
+                5000,
+            )
             return
         self._push_undo()
         existing = next((p for p in win.manual if abs(p.time_sec - t) < 0.05 and not p.is_end), None)
@@ -741,7 +825,7 @@ class AnnotationController(QObject):
     def delete_selected(self):
         win = self.win
         idx = self._selected_manual_index()
-        if idx < 0 or win.manual[idx].is_end:
+        if idx < 0:
             return
         self._push_undo()
         del win.manual[idx]
@@ -752,6 +836,15 @@ class AnnotationController(QObject):
     def _set_code(self, idx: int, code: int):
         win = self.win
         if not (0 <= idx < len(win.manual)):
+            return
+        if win.manual[idx].is_end:
+            if int(code) not in END_CODES:
+                return
+            self._push_undo()
+            win.manual[idx].code = int(code)
+            win.ana_end_code = int(code)
+            win._set_dirty(True)
+            self.refresh_tracks()
             return
         self._push_undo()
         win.manual[idx].code = code
@@ -767,13 +860,17 @@ class AnnotationController(QObject):
         idx = win._marker_map[mi]
         p = win.manual[idx]
         p.time_sec = t
-        i = int(np.clip(round((t - win.t0) * win.fs), 0, len(win.v) - 1)) if len(win.v) else 0
-        p.voltage = float(win.v[i]) if len(win.v) else 0.0
+        if p.is_end:
+            p.voltage = 0.0
+        else:
+            i = int(np.clip(round((t - win.t0) * win.fs), 0, len(win.v) - 1)) if len(win.v) else 0
+            p.voltage = float(win.v[i]) if len(win.v) else 0.0
         if 0 <= idx < len(win._manual_times):
             win._manual_times[idx] = float(t)
         if win.view_mode != "pred":
             win.manual_band.update_point_time(idx, t)
-        win.status_cursor.setText(f"moving {waveform_name(p.code)} to {t:.2f} s")
+        label = f"End ({p.code})" if p.is_end else waveform_name(p.code)
+        win.status_cursor.setText(f"moving {label} to {t:.2f} s")
         if finished:
             win._set_dirty(True)
             win.refresh_tracks()
@@ -815,11 +912,14 @@ class AnnotationController(QObject):
 
     def _on_table_edit(self, row: int, col: int, value) -> bool:
         win = self.win
-        if not (0 <= row < len(win.manual)) or win.manual[row].is_end:
+        if not (0 <= row < len(win.manual)):
             return False
+        p = win.manual[row]
         if col == 1:
             code = int(value)
-            if code == win.manual[row].code:
+            if code == p.code:
+                return False
+            if p.is_end and code not in END_CODES:
                 return False
             QTimer.singleShot(0, lambda r=row, c=code: self._set_code(r, c))
             return True
@@ -828,20 +928,44 @@ class AnnotationController(QObject):
                 t = round(float(str(value).replace(",", ".")), 2)
             except ValueError:
                 return False
-            if not (win.t0 <= t < win.t_end):
+            if p.is_end:
+                sig_end = round(win.t_end, 2)
+                if not (win.t0 < t <= sig_end + 1e-6):
+                    win.statusBar().showMessage(
+                        f"{t:.2f} s is outside the loaded recording ({win.t0:.0f}–{sig_end:.2f} s)", 5000
+                    )
+                    return False
+                t = min(t, sig_end)
+                body_times = [q.time_sec for q in win.manual if not q.is_end]
+                if body_times and t <= max(body_times):
+                    win.statusBar().showMessage(
+                        f"End marker must be after the last waveform marker ({max(body_times):.2f} s)", 5000
+                    )
+                    return False
+                self._push_undo()
+                p.time_sec = t
+                p.voltage = 0.0
+                win._set_dirty(True)
+                QTimer.singleShot(
+                    0,
+                    lambda t_val=t: (self.refresh_tracks(), self._select_manual_at(t_val), win.center_on(t_val), win.set_cursor(t_val)),
+                )
+                return True
+            ends = [q.time_sec for q in win.manual if q.is_end]
+            upper = min(ends[0], win.t_end) if ends else win.t_end
+            if not (win.t0 <= t < upper):
                 win.statusBar().showMessage(
-                    f"{t:.2f} s is outside the loaded recording ({win.t0:.0f}–{win.t_end:.0f} s)", 5000
+                    f"{t:.2f} s is outside the allowed range ({win.t0:.0f}–{upper:.2f} s)", 5000
                 )
                 return False
-            if any(abs(p.time_sec - t) < 0.005 for i, p in enumerate(win.manual) if i != row):
+            if any(abs(q.time_sec - t) < 0.005 for i, q in enumerate(win.manual) if i != row):
                 win.statusBar().showMessage(f"There is already a marker at {t:.2f} s", 5000)
                 return False
             self._push_undo()
-            p = win.manual[row]
             p.time_sec = t
             p.voltage = float(win.v[int(np.clip(round((t - win.t0) * win.fs), 0, len(win.v) - 1))])
-            ends = [q for q in win.manual if q.is_end]
-            win.manual = merge_consecutive([q for q in win.manual if not q.is_end]) + ends
+            ends_pts = [q for q in win.manual if q.is_end]
+            win.manual = merge_consecutive([q for q in win.manual if not q.is_end]) + ends_pts
             win._set_dirty(True)
             QTimer.singleShot(
                 0,
@@ -881,8 +1005,23 @@ class AnnotationController(QObject):
     def _code_menu(self, menu, idx: int):
         from .epg_io import waveforms
 
+        p = self.win.manual[idx]
+        if p.is_end:
+            other = 99 if p.code == 12 else 12
+            menu.addAction(f"Switch to End ({other})", lambda i=idx, c=other: self._set_code(i, c))
+            if self.win.has_signal():
+                menu.addAction(
+                    "Move to end of trace",
+                    lambda c=p.code: self.set_end_marker(c, at_trace_end=True),
+                )
+            menu.addSeparator()
+            menu.addAction(
+                "Delete end marker", lambda i=idx: (self.win.manual_markers.set_selected(-1), self._delete_index(i))
+            )
+            return
+
         sub = menu.addMenu("Change to")
-        for w in waveforms():
+        for w in waveforms(include_end=False):
             k = key_text(w.key)
             a = sub.addAction(f"{w.name}" + (f"\t{k}" if k else ""))
             a.triggered.connect(lambda _c=False, c=w.code, i=idx: self._set_code(i, c))
@@ -892,7 +1031,7 @@ class AnnotationController(QObject):
 
     def _delete_index(self, idx: int):
         win = self.win
-        if 0 <= idx < len(win.manual) and not win.manual[idx].is_end:
+        if 0 <= idx < len(win.manual):
             self._push_undo()
             del win.manual[idx]
             win._set_dirty(True)
@@ -913,7 +1052,7 @@ class AnnotationController(QObject):
 
         win = self.win
         row = win.table.indexAt(pos).row()
-        if not (0 <= row < len(win.manual)) or win.manual[row].is_end:
+        if not (0 <= row < len(win.manual)):
             return
         menu = QMenu(win)
         self._code_menu(menu, row)
@@ -976,8 +1115,15 @@ class AnnotationController(QObject):
         if hi < win.t_end - 1e-6 and resume_code is not None and not any(abs(p.time_sec - hi) < 1e-6 for p in keep):
             i = int(np.clip(round((hi - win.t0) * win.fs), 0, len(win.v) - 1))
             keep.append(AnnotationPoint(resume_code, hi, float(win.v[i])))
+        body_merged = merge_consecutive(keep + new)
+        last_body = body_merged[-1].time_sec if body_merged else win.t0
         ends = [p for p in win.manual if p.is_end]
-        win.manual = merge_consecutive(keep + new) + ends
+        if ends:
+            end_pt = ends[-1]
+            if end_pt.time_sec <= last_body:
+                end_pt = AnnotationPoint(end_pt.code, round(max(hi, last_body + 0.01), 2), 0.0)
+            ends = [end_pt]
+        win.manual = body_merged + ends
         win._set_dirty(True)
         if win.view_mode != "compare":
             win.mode_combo.setCurrentIndex(0)
@@ -1074,7 +1220,7 @@ class WorkflowController(QObject):
             win,
             "Open EPG recording",
             win.data_dir,
-            "EPG recordings (*.D0* *.d0* *.A0* *.a0* *.csv *.txt *.dat);;All files (*)",
+            signal_file_dialog_filter(),
         )
         if path:
             self.open_recording(path)
@@ -1102,12 +1248,19 @@ class WorkflowController(QObject):
             paths, idx = hourly_sequence(path)
             if task.stopped():
                 raise InterruptedError
+            file_counts: List[Tuple[str, int]] = []
             if stitch and len(paths) > 1:
-                v = read_signal_files(paths)
+                chunks = []
+                for p in paths:
+                    chunk = read_signal_file(p)
+                    file_counts.append((os.path.basename(p), len(chunk)))
+                    chunks.append(chunk)
+                v = np.concatenate(chunks).astype(np.float32, copy=False) if chunks else np.zeros(0, dtype=np.float32)
                 hn = hour_number(paths[0])
                 t0 = (hn - 1) * 3600.0 if hn else 0.0
             else:
                 v = read_signal_file(path)
+                file_counts.append((os.path.basename(path), len(v)))
                 hn = hour_number(path)
                 t0 = (hn - 1) * 3600.0 if hn else 0.0
             if len(v) == 0:
@@ -1123,6 +1276,11 @@ class WorkflowController(QObject):
             fs = current_fs if keep_annotations else float(read_recording_fs(paths))
             t = t0 + np.arange(len(v), dtype=np.float64) / fs
             t_end = float(t[-1]) + 1.0 / fs
+            hour_starts: List[float] = []
+            acc = 0
+            for _, cnt in file_counts:
+                hour_starts.append(t0 + acc / fs)
+                acc += cnt
             tx, vx = envelope(t, v)
 
             seg = v[:: max(1, len(v) // 200000)]
@@ -1134,7 +1292,7 @@ class WorkflowController(QObject):
             manual: Optional[List[AnnotationPoint]] = None
             ana_path = ""
             ana_encoding = "utf-8"
-            ana_end_code = 12
+            ana_end_code = default_end_code()
             pred: Optional[List[AnnotationPoint]] = None
             pred_label = ""
             pred_path = ""
@@ -1186,6 +1344,8 @@ class WorkflowController(QObject):
                 "path": path,
                 "paths": paths,
                 "idx": idx,
+                "file_counts": file_counts,
+                "hour_starts": hour_starts,
                 "v": v,
                 "t": t,
                 "t0": t0,
@@ -1227,6 +1387,7 @@ class WorkflowController(QObject):
         win.fs = payload["fs"]
         win.file_path = path
         win.hour_paths, win.hour_idx = paths, payload["idx"]
+        win.hour_starts = payload.get("hour_starts", [])
         win.v = payload["v"]
         win.t0 = payload["t0"]
         win.t = payload["t"]
@@ -1273,7 +1434,12 @@ class WorkflowController(QObject):
         name = os.path.splitext(os.path.basename(path))[0]
         hours = f"{len(paths)} hourly files" if (win.stitch and len(paths) > 1) else os.path.basename(path)
         ana = f" · {os.path.basename(win.ana_path)}" if win.ana_path else " · no .ANA found"
-        win.status_file.setText(f"{name} · {hours} · {len(win.v) / win.fs / 3600:.2f} h at {win.fs:g} Hz{ana}")
+        total_sec = len(win.v) / win.fs
+        win.status_file.setText(f"{name} · {hours} · {total_sec / 3600:.2f} h at {win.fs:g} Hz{ana}")
+        tip_lines = [f"{name}: {len(win.v):,} samples ({total_sec:.2f} s, {total_sec / 3600:.2f} h) at {win.fs:g} Hz"]
+        for fname, cnt in payload.get("file_counts", ()):
+            tip_lines.append(f"  {fname}: {cnt:,} samples ({cnt / win.fs:.2f} s)")
+        win.status_file.setToolTip("\n".join(tip_lines))
         win.refresh_tracks()
         win._update_enabled()
         win.plot_ctrl._sync_x_scroll(*win.plot.viewRange()[0])
@@ -1305,7 +1471,8 @@ class WorkflowController(QObject):
             return
         if win.stitch and len(win.hour_paths) > 1:
             win.hour_idx = new
-            start = win.t0 + new * 3600.0
+            starts = getattr(win, "hour_starts", None)
+            start = starts[new] if (starts and new < len(starts)) else (win.t0 + new * 3600.0)
             width = min(3600.0, win.plot.viewRange()[0][1] - win.plot.viewRange()[0][0])
             win.plot.setXRange(start, min(win.t_end, start + width), padding=0)
             self._update_hour_label()

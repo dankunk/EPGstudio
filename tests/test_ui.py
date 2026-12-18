@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import QApplication
 from epg_studio import theme
 from epg_studio.app import EPGStudio, load_app_icon
 from epg_studio.dataset_dialog import DatasetReportDialog
-from epg_studio.epg_io import AnnotationPoint, DiscoveryReport
+from epg_studio.epg_io import AnnotationPoint, DiscoveryReport, check_rules, read_ana
 from epg_studio.evaluation import EvaluationDialog
 from epg_studio.feeding_dialog import FeedingVariablesDialog
 from epg_studio.feeding_vars import AnnotationSource
@@ -142,6 +142,109 @@ class TestEPGStudioUI(unittest.TestCase):
         self.win.copy_predictions_to_manual(window_only=False)
         self.app.processEvents()
         self.assertTrue(any(p.code == 8 for p in self.win.manual))
+
+    def test_end_marker_controls_edit_save_and_undo(self):
+        self._load_synthetic_recording()
+        win = self.win
+        # Unified 4x3 waveform button grid includes F12 End and Trace end; Zoom X Full button is removed
+        self.assertFalse(hasattr(win, "btn_zoom_x_full"))
+        self.assertEqual(win.wave_grid.count(), 12)
+        self.assertEqual(win.wave_grid.rowCount(), 3)
+        self.assertEqual(win.wave_grid.columnCount(), 4)
+        self.assertIsNotNone(win.btn_end)
+        self.assertIn("F12", win.btn_end.text())
+        self.assertIn("End", win.btn_end.text())
+        self.assertTrue(any(a.shortcut().toString() == "F12" for a in win._wave_actions))
+
+        # Start with annotations lacking an end marker
+        win.manual = [
+            AnnotationPoint(1, 0.0, 0.0),
+            AnnotationPoint(2, 123.45, 0.1),
+            AnnotationPoint(1, 1000.0, 0.0),
+        ]
+        win.refresh_tracks()
+        self.assertTrue(any("No end marker" in v.message for v in check_rules(win.manual)))
+
+        # Place End (default code 12) early at cursor (14400 s) via unified End button
+        win.set_cursor(14400.0)
+        win.btn_end.click()
+        self.app.processEvents()
+        self.assertTrue(win.manual[-1].is_end)
+        self.assertEqual(win.manual[-1].code, 12)
+        self.assertAlmostEqual(win.manual[-1].time_sec, 14400.0, places=2)
+        self.assertEqual(win.ana_end_code, 12)
+        self.assertEqual(check_rules(win.manual), [])
+        self.assertAlmostEqual(win._end_time(), 14400.0, places=2)
+
+        # Switching End code 12 -> 99 via table edit works
+        end_row = len(win.manual) - 1
+        self.assertTrue(win._on_table_edit(end_row, 1, 99))
+        self.app.processEvents()
+        self.assertEqual(win.manual[-1].code, 99)
+        self.assertEqual(win.ana_end_code, 99)
+
+        # Saving respects the explicit early End (99) timestamp rather than overwriting with t_end
+        out_ana = os.path.join(self._tmp.name, "early_end.ANA")
+        win.ana_path = out_ana
+        self.assertTrue(win.save_ana(ask=False))
+        saved = read_ana(out_ana)
+        self.assertEqual(saved.end_code, 99)
+        self.assertEqual(saved.points[-1].code, 99)
+        self.assertAlmostEqual(saved.points[-1].time_sec, 14400.0, places=2)
+
+        # Placing a regular waveform past the End marker is blocked
+        win.set_cursor(15000.0)
+        n_before = len(win.manual)
+        win.insert_marker(2)
+        self.assertEqual(len(win.manual), n_before)
+
+        # Moving End marker to trace end via unified Trace end button + undo/redo
+        win.btn_end_trace.click()
+        self.app.processEvents()
+        self.assertAlmostEqual(win.manual[-1].time_sec, 28800.0, places=2)
+        self.assertEqual(win.manual[-1].code, 99)
+
+        win.undo()
+        self.assertAlmostEqual(win.manual[-1].time_sec, 14400.0, places=2)
+        win.redo()
+        self.assertAlmostEqual(win.manual[-1].time_sec, 28800.0, places=2)
+
+        # Deleting selected End marker and undoing
+        win._select_manual_at(28800.0)
+        win.delete_selected()
+        self.assertFalse(any(p.is_end for p in win.manual))
+        win.undo()
+        self.assertTrue(win.manual[-1].is_end)
+
+        # WaveformSettingsDialog allows customizing End code to 99 and locks its training label
+        ws = WaveformSettingsDialog(win, win._reserved_keys())
+        end_r = next(r for r in range(ws.table.rowCount()) if ws.table.cellWidget(r, 0).value() == 12)
+        self.assertFalse(ws.table.cellWidget(end_r, 6).isEnabled())
+        ws.table.cellWidget(end_r, 0).setValue(99)
+        self.assertFalse(ws.table.cellWidget(end_r, 6).isEnabled())
+        self.assertIsNone(ws.validate())
+        self.assertTrue(any(w.code == 99 and w.key == "F12" for w in ws.result_defs))
+        ws.close()
+        ws.deleteLater()
+
+    def test_open_recording_stitches_more_than_8_hourly_files(self):
+        rec_dir = os.path.join(self._tmp.name, "ten_hours")
+        os.makedirs(rec_dir, exist_ok=True)
+        for h in range(1, 11):
+            p = os.path.join(rec_dir, f"rec10.D{h:02d}")
+            header = b"EPG: 01-01-2026 08:00:00/rec.time=10.00/smpl.frq= 100.000Hz\r\nnotes\r\n\r\n"
+            samples = np.full(1000, float(h) * 0.1, dtype="<f4")
+            with open(p, "wb") as f:
+                f.write(header + samples.tobytes())
+
+        worker = self.win.open_recording(os.path.join(rec_dir, "rec10.D01"))
+        self.assertTrue(worker.wait(5000))
+        self.app.processEvents()
+        self.assertEqual(len(self.win.hour_paths), 10)
+        self.assertEqual(len(self.win.v), 10000)
+        self.assertAlmostEqual(self.win.t_end, 100.0, places=2)
+        self.assertIn("10 hourly files", self.win.status_file.text())
+        self.assertIn("rec10.D10", self.win.status_file.toolTip())
 
     def test_dialogs_open_and_size_columns_cleanly(self):
         self._load_synthetic_recording()

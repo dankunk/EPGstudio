@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-44AA99)](LICENSE)
 
 > [!WARNING]
-> **Pre-1.0 Alpha Release (`v0.2.5`) — Back Up Your Data First**
+> **Pre-1.0 Alpha Release (`v0.2.6`) — Back Up Your Data First**
 >
 > EPG Studio is currently below `1.0.0` and is an active **alpha release**. Before using EPG Studio on important experiments:
 > 1. **Back up your raw recordings and `.ANA` files** and work on **copies of your data** first before using it for mission-critical workflows.
@@ -30,7 +30,7 @@
 ## Key Features & Quality-of-Life Highlights
 
 * **Smooth Multi-Hour Navigation & Easy Scrolling:** Peak-envelope downsampling renders 8-hour to 24-hour+ recordings smoothly. Navigate with click-to-seek on the overview bar, **mouse wheel** time zoom, **`Shift+Wheel`** voltage pan, **`Ctrl+Wheel`** voltage zoom, horizontal/vertical scrollbars, window presets (`W` to snap), `Fit Y` (`F`), and full keyboard shortcuts (`Left`/`Right`, `PgUp`/`PgDown`, `=`/`-`, `Shift+Left`/`Shift+Right`, `Ctrl+Left`/`Ctrl+Right`).
-* **Fast Drag-and-Drop Annotation:** Insert waveforms with single keys (`1`–`9`, `F10`, customizable via `Ctrl+,`), **drag and drop transition markers** directly on the signal trace, right-click markers or table rows to re-label/delete, double-click `Wave` or `Start (s)` cells to edit inline, undo/redo up to 200 edits (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), and validate against EPG transition grammar live.
+* **Fast Drag-and-Drop Annotation:** Insert waveforms and end-of-recording markers with single keys (`1`–`9`, `F10`, `F12`, plus `⇥ Trace end`; names, codes, colors, and keys are all customizable via `Ctrl+,`), **drag and drop transition markers** directly on the signal trace, right-click markers or table rows to re-label/delete, double-click `Wave` or `Start (s)` cells to edit inline, undo/redo up to 200 edits (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), and validate against EPG transition grammar live.
 * **Live Frequency Context While Annotating:** Embedded `0–25 Hz` STFT **Spectrogram** synchronized under the trace (`<= 30 min` windows) plus a non-modal **Spectral Power** popup (`Ctrl+T`) for inspecting dominant waveform frequencies.
 * **Built-In Aphid Feeding Variables (`Ctrl+Shift+F`):** Pure-Python engine computing all **126** feeding variables (`124` active NPAC-EPGv v1.1 variables + `d_2ndPr` and `n_veryshortPr` from DiscoEPG), with Walker et al. (2024) truncated waveform handling, `overall` / `discrete` hourly / `cumulative` hourly modes, Long & Wide views, and `.csv` / multi-sheet `.xlsx` export.
 * **Dark & Light Themes:** Switch themes live from the toolbar or `View -> Theme` (saved across sessions).
@@ -131,7 +131,7 @@ EPG Studio requires **Python 3.13+** and **[uv](https://docs.astral.sh/uv/)**.
 ## Roadmap & Upcoming Publication
 
 * **Method Paper (Coming Soon):** A manuscript describing **EPG Studio** and the **`EPGContextSegmenter`** architecture, training pipeline, and benchmark evaluations in greater detail is currently in preparation.
-* **Release Milestones:** Following this initial **alpha (`v0.2.5-alpha`)** release, we are working toward a **beta release** (incorporating early user feedback, cross-platform packaging improvements, and workflow polish) and ultimately a stable **`v1.0.0` release**.
+* **Release Milestones:** Following our **alpha (`v0.2.x-alpha`)** releases, we are working toward a **beta release** (incorporating early user feedback, cross-platform packaging improvements, and workflow polish) and ultimately a stable **`v1.0.0` release**.
 
 ---
 
@@ -144,10 +144,10 @@ If you use EPG Studio in your research or derivative tools, please cite this Git
   author       = {Kunk, Daniel and Nalam, Vamsi},
   title        = {{EPG Studio}: Desktop Annotation, Deep-Learning Waveform Segmentation, and Feeding-Variable Analysis for Electrical Penetration Graph (EPG) Recordings},
   year         = {2026},
-  version      = {v0.2.5-alpha},
-  howpublished = {\url{https://github.com/dankunk/EPGstudio/releases/tag/v0.2.5-alpha}},
+  version      = {v0.2.6-alpha},
+  howpublished = {\url{https://github.com/dankunk/EPGstudio/releases/tag/v0.2.6-alpha}},
   url          = {https://github.com/dankunk/EPGstudio},
-  note         = {GitHub release, version 0.2.5-alpha}
+  note         = {GitHub release, version 0.2.6-alpha}
 }
 ```
 

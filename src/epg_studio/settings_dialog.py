@@ -25,7 +25,21 @@ def load_waveforms(settings) -> List[WaveformDef]:
     raw = settings.value(SETTINGS_KEY, "")
     if raw:
         try:
-            return [WaveformDef.from_dict(d) for d in json.loads(raw)]
+            defs = [WaveformDef.from_dict(d) for d in json.loads(raw)]
+            if not any(int(w.code) in END_CODES for w in defs):
+                used_keys = {w.key.upper() for w in defs if w.key}
+                defs.append(
+                    WaveformDef(
+                        12,
+                        "End",
+                        "End of recording",
+                        "#D9665B",
+                        "" if "F12" in used_keys else "F12",
+                        True,
+                        TRAIN_IGNORE,
+                    )
+                )
+            return defs
         except (ValueError, TypeError, KeyError):
             pass
     return default_waveforms()
@@ -108,10 +122,11 @@ class WaveformSettingsDialog(QDialog):
         lay.setContentsMargins(14, 14, 14, 14)
         lay.setSpacing(10)
         intro = QLabel("Codes are written to .ANA files exactly as entered, so keep the Stylet+ codes for standard "
-                       "waveforms. <b>Training label</b> decides how a code is used when training or evaluating "
-                       "models: as one of the seven model classes, as part of the waveform before it (how DiscoEPG "
-                       "treats pd subphases), or not at all. For example, pathway subphases A and B could be added "
-                       "with training label C.")
+                       "waveforms (codes <b>12</b> and <b>99</b> mark the end of a recording—change End from 12 to 99 "
+                       "here if your lab uses 99). You can customize names, descriptions, colours, buttons, and "
+                       "keyboard shortcuts freely. <b>Training label</b> decides how a code is used when training or "
+                       "evaluating models: as one of the seven model classes, as part of the waveform before it (how "
+                       "DiscoEPG treats pd subphases), or not at all.")
         intro.setWordWrap(True)
         theme.set_role(intro, "muted")
         lay.addWidget(intro)
@@ -180,9 +195,23 @@ class WaveformSettingsDialog(QDialog):
         combo = QComboBox()
         for val, label in TRAIN_OPTIONS:
             combo.addItem(label, val)
-        idx = combo.findData(w.train_as)
+        idx = combo.findData(TRAIN_IGNORE if int(w.code) in END_CODES else w.train_as)
         combo.setCurrentIndex(idx if idx >= 0 else combo.findData(TRAIN_IGNORE))
+        self._sync_end_train_combo(int(w.code), combo)
+        code.valueChanged.connect(lambda val, cb=combo: self._sync_end_train_combo(int(val), cb))
         self.table.setCellWidget(r, 6, combo)
+
+    @staticmethod
+    def _sync_end_train_combo(code_val: int, combo: QComboBox):
+        is_end = code_val in END_CODES
+        if is_end:
+            idx = combo.findData(TRAIN_IGNORE)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            combo.setToolTip("End-of-recording codes (12 / 99) mark the end of labelled signal and are not trained as a class.")
+        else:
+            combo.setToolTip("")
+        combo.setEnabled(not is_end)
 
     def _row_def(self, r: int) -> WaveformDef:
         return WaveformDef(
@@ -224,7 +253,7 @@ class WaveformSettingsDialog(QDialog):
         codes, names, keys = {}, {}, {}
         for w in defs:
             if w.code in END_CODES:
-                return f"Code {w.code} is reserved for the end-of-recording marker."
+                w.train_as = TRAIN_IGNORE
             if w.code in codes:
                 return f"Code {w.code} is used twice ({codes[w.code]} and {w.name})."
             codes[w.code] = w.name or f"#{w.code}"

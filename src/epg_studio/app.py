@@ -53,7 +53,15 @@ from PyQt6.QtWidgets import (
 
 from . import __version__, disco, theme
 from .decoding import DecoderConfig
-from .epg_io import AnnotationPoint, Recording, set_waveforms, waveforms
+from .epg_io import (
+    END_CODES,
+    AnnotationPoint,
+    Recording,
+    default_end_code,
+    end_waveform,
+    set_waveforms,
+    waveforms,
+)
 from .inference import PredictorCache
 from .settings_dialog import WaveformSettingsDialog, key_text, load_waveforms, save_waveforms
 from .ui_controllers import (
@@ -147,6 +155,7 @@ class EPGStudio(QMainWindow):
         # recording state
         self.file_path = ""
         self.hour_paths: List[str] = []
+        self.hour_starts: List[float] = []
         self.hour_idx = 0
         self.t = np.zeros(0)
         self.v = np.zeros(0, dtype=np.float32)
@@ -161,7 +170,7 @@ class EPGStudio(QMainWindow):
         self.pred_dirty = False
         self.ana_path = ""
         self.ana_encoding = "utf-8"
-        self.ana_end_code = 12
+        self.ana_end_code = default_end_code()
         self.dirty = False
         self.undo_stack: List[List[AnnotationPoint]] = []
         self.redo_stack: List[List[AnnotationPoint]] = []
@@ -365,8 +374,7 @@ class EPGStudio(QMainWindow):
         nl.addWidget(_muted("Zoom X"))
         self.btn_zoom_x_out = _nav_btn("−", "Zoom out time axis  (-)", lambda: self.zoom(2.0), repeat=True)
         self.btn_zoom_x_in = _nav_btn("+", "Zoom in time axis  (=)", lambda: self.zoom(0.5), repeat=True)
-        self.btn_zoom_x_full = _nav_btn("Full", "Show whole recording", lambda: self.set_x_window(None))
-        for b in (self.btn_zoom_x_out, self.btn_zoom_x_in, self.btn_zoom_x_full):
+        for b in (self.btn_zoom_x_out, self.btn_zoom_x_in):
             nl.addWidget(b)
 
         nl.addWidget(_nav_sep())
@@ -549,6 +557,17 @@ class EPGStudio(QMainWindow):
         self.act_delete = QAction("Delete marker", self, triggered=self.delete_selected)
         self.act_delete.setShortcuts([QKeySequence(Qt.Key.Key_Delete), QKeySequence(Qt.Key.Key_Backspace)])
         for a in (self.act_undo, self.act_redo, self.act_delete):
+            e.addAction(a)
+        e.addSeparator()
+        self.act_end_mark = QAction(
+            f"Mark end of recording (code {default_end_code()})",
+            self,
+            triggered=lambda: self.set_end_marker(default_end_code()),
+        )
+        self.act_end_trace = QAction(
+            "Mark end at end of trace", self, triggered=lambda: self.set_end_marker(at_trace_end=True)
+        )
+        for a in (self.act_end_mark, self.act_end_trace):
             e.addAction(a)
         e.addSeparator()
         e.addAction(
@@ -1248,6 +1267,23 @@ class EPGStudio(QMainWindow):
         self.act_undo.setEnabled(bool(self.undo_stack))
         self.btn_undo.setEnabled(bool(self.undo_stack))
         self.act_redo.setEnabled(bool(self.redo_stack))
+        for ctrl in (
+            getattr(self, "act_end_mark", None),
+            getattr(self, "act_end_trace", None),
+        ):
+            if ctrl is not None:
+                ctrl.setEnabled(has)
+        if hasattr(self, "act_end_mark"):
+            ew = end_waveform()
+            ek = key_text(ew.key)
+            self.act_end_mark.setText(
+                f"Mark end of recording (code {ew.code})" + (f"  [{ek}]" if ek else "")
+            )
+        if hasattr(self, "btn_end_trace"):
+            scope = "currently loaded hour" if (not self.stitch and len(self.hour_paths) > 1) else "loaded recording"
+            self.btn_end_trace.setToolTip(
+                f"Place {end_waveform().name} (code {self.ana_end_code}) at the end of the {scope}"
+            )
         for b in (self.btn_copy_all, self.btn_copy_view, self.btn_save_pred, self.btn_clear_pred):
             b.setEnabled(bool(self.pred))
         if hasattr(self, "ann_tabs"):
@@ -1294,19 +1330,40 @@ class EPGStudio(QMainWindow):
             if item.widget():
                 item.widget().deleteLater()
         shown = [w for w in waveforms() if w.button]
-        cols = 4 if len(shown) <= 12 else 5
+        total = len(shown) + 1  # include unified Trace end button in the same grid
+        cols = 4 if total <= 12 else 5
+        self.btn_end = None
         for i, w in enumerate(shown):
             k = key_text(w.key)
-            b = _button(
-                f"{k}  {w.name}" if k else w.name,
-                "wave",
-                f"Insert {w.name} ({w.desc or 'code ' + str(w.code)}) at the cursor"
-                + (f"  —  key {k}" if k else "")
-                + f"\nStylet+ code {w.code}",
-            )
+            if w.code in END_CODES:
+                tip = (
+                    f"Mark {w.desc.lower() if w.desc else 'end of recording'} ({w.name}) at the cursor"
+                    + (f"  —  key {k}" if k else "")
+                    + f"\nStylet+ code {w.code} (change code/key/colour in Options → Waveforms, keys and colours)"
+                )
+            else:
+                tip = (
+                    f"Insert {w.name} ({w.desc or 'code ' + str(w.code)}) at the cursor"
+                    + (f"  —  key {k}" if k else "")
+                    + f"\nStylet+ code {w.code}"
+                )
+            b = _button(f"{k}  {w.name}" if k else w.name, "wave", tip)
             b.setStyleSheet(f"QPushButton {{ border-left: 4px solid {w.color}; }}")
             b.clicked.connect(lambda _c=False, c=w.code: self.insert_marker(c))
+            if w.code in END_CODES and self.btn_end is None:
+                self.btn_end = b
             self.wave_grid.addWidget(b, i // cols, i % cols)
+
+        ew = end_waveform()
+        self.btn_end_trace = _button(
+            "⇥ Trace end",
+            "wave",
+            f"Place {ew.name} (code {self.ana_end_code}) at the end of the loaded recording",
+        )
+        self.btn_end_trace.setStyleSheet(f"QPushButton {{ border-left: 4px solid {ew.color}; }}")
+        self.btn_end_trace.clicked.connect(lambda: self.set_end_marker(at_trace_end=True))
+        idx = len(shown)
+        self.wave_grid.addWidget(self.btn_end_trace, idx // cols, idx % cols)
 
     def _rebuild_wave_shortcuts(self):
         for a in self._wave_actions:
@@ -1347,6 +1404,8 @@ class EPGStudio(QMainWindow):
             )
         set_waveforms(dlg.result_defs)
         save_waveforms(self.settings, dlg.result_defs)
+        if not any(p.is_end for p in self.manual):
+            self.ana_end_code = default_end_code()
         self._rebuild_wave_buttons()
         self._rebuild_wave_shortcuts()
         self.refresh_tracks()
@@ -1627,6 +1686,9 @@ class EPGStudio(QMainWindow):
 
     def insert_marker(self, code: int):
         self.ann_ctrl.insert_marker(code)
+
+    def set_end_marker(self, code: Optional[int] = None, t: Optional[float] = None, at_trace_end: bool = False):
+        self.ann_ctrl.set_end_marker(code=code, t=t, at_trace_end=at_trace_end)
 
     def _select_manual_at(self, t: float):
         self.ann_ctrl._select_manual_at(t)
